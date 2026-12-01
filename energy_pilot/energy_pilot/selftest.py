@@ -141,8 +141,12 @@ class SelfTest:
         """What can be tested now - and why not."""
         f = self.ov.flow()
         out: dict[str, Any] = {}
+        from .control import supplier_runs_battery
+
         if self.ctl.profile_steps("battery") and (f.get("has") or {}).get("battery"):
             out["battery"] = None if f.get("battery") is not None else "no_power"
+            if supplier_runs_battery(self.ctl.ha.states):
+                out["battery"] = "supplier"  # Octopus Intelligent Flux runs it: no test that would fight it
         else:
             out["battery"] = "no_battery"
         if self.ctl.entities.get("car") or self.ctl.platforms.get("car"):
@@ -209,7 +213,16 @@ class SelfTest:
         """After a restart in the middle of a test: put the saved values back."""
         if self.state.get("saved") and not self.state.get("restored"):
             _LOGGER.info("A test was cut short - putting the saved settings back")
-            await self._restore()
+            parts = set(self.state.get("parts") or ["battery", "car"])
+            # The parts are left alone meanwhile, as during the test: the round can't write its order while the
+            # saved settings go back (and have them written over it after) - it sets its own afresh after.
+            self.ctl.testing = set(getattr(self.ctl, "testing", set())) | parts
+            try:
+                await self._restore()
+            finally:
+                self.ctl.testing = set(getattr(self.ctl, "testing", set())) - parts
+                for p in parts:
+                    self.ctl.last.pop(p, None)
 
     # ---------- the test ----------
     async def _run(self, parts: list[str]) -> None:
@@ -270,7 +283,8 @@ class SelfTest:
             for e in self._entities(p):
                 st = self.ctl.ha.states.get(e) or {}
                 v = st.get("state")
-                if e.split(".")[0] in ("select", "number", "switch") and v not in (None, "unavailable", "unknown"):
+                # (time too: a Sofar's or SolaX's charge window the test sets is the owner's own again afterwards)
+                if e.split(".")[0] in ("select", "number", "switch", "time") and v not in (None, "unavailable", "unknown"):
                     out[e] = v
         return out
 
@@ -321,6 +335,8 @@ class SelfTest:
                 calls.append({"domain": "number", "service": "set_value", "data": {"entity_id": e, "value": int(n) if n.is_integer() else n}})
             elif d == "switch" and v in ("on", "off"):
                 calls.append({"domain": "switch", "service": f"turn_{v}", "data": {"entity_id": e}})
+            elif d == "time":
+                calls.append({"domain": "time", "service": "set_value", "data": {"entity_id": e, "time": v}})
         return calls
 
     def _offline(self, e: str | None) -> bool:
@@ -533,6 +549,13 @@ class SelfTest:
             elif intent == "hold" and soc is not None:
                 c["target"] = round(soc)
             calls = self.ctl.calls("battery", {"intent": intent, "ctx": c})
+            if intent != "export" and hasattr(self.ctl, "_restore"):
+                # After selling: the grid setpoint the sale set below 0 back to 0 (Victron sells on as told) - as the
+                # controller does; it read "no reaction" for normal (#87). The owner's own value is put back at the end.
+                try:
+                    calls = calls + self.ctl._restore("battery", intent)
+                except Exception:  # noqa: BLE001
+                    pass
             await self._step("battery", intent, calls, lambda fl, b, i=intent: _expect(i, fl, b), wait_s, base)
 
     def _car_soc(self) -> float | None:
@@ -558,13 +581,25 @@ class SelfTest:
                 self._result("car", step, "skipped", why="car_full", seen={"soc": soc})
             return
         onoff = bool(getattr(self.ctl, "onoff", lambda _p: False)("car"))
-        for step, intent, amps in (("start", "charge", top), ("low", "charge", 6), ("stop", "stop", top)):
+        low = max(6, int(getattr(self.ctl, "min_amps", lambda _p: None)("car") or 6))
+        for step, intent, amps in (("start", "charge", top), ("low", "charge", low), ("stop", "stop", top)):
             if self._stop:
                 return
             if step == "low" and onoff:
                 continue
             calls = self.ctl.calls("car", {"intent": intent, "ctx": {"current": amps}})
             await self._step("car", step, calls, lambda fl, b, s=step: _expect_car(s, fl, b), WAIT_S["car"], base)
+            if step == "low" and (self.state.get("results") or [{}])[-1].get("result") == "failed" \
+                    and (self.ov.flow().get("ev") or 0) < 200 and amps < 10:
+                # The charging stopped at this current (some cars stop at 6 A, and the charger then won't start again
+                # until plugged in anew): it is never asked for less again, and tried once one amp higher
+                self.ov.save({"car_min_a": {**(self.ov.settings.get("car_min_a") or {}), "car": amps + 1}})
+                _LOGGER.info("The car stopped charging at %d A - %d A is the least from now on", amps, amps + 1)
+                await self._step("car", "start", self.ctl.calls("car", {"intent": "charge", "ctx": {"current": top}}),
+                                 lambda fl, b: _expect_car("start", fl, b), WAIT_S["car"], base)
+                # (the start again replaces the first start's line; the low step's new result replaces the failed one)
+                calls = self.ctl.calls("car", {"intent": "charge", "ctx": {"current": amps + 1}})
+                await self._step("car", "low", calls, lambda fl, b: _expect_car("low", fl, b), WAIT_S["car"], base)
             if step == "start" and onoff:
                 # Full power or nothing: there is no slower charging to test (it failed as "no reaction")
                 self._result("car", "low", "skipped", why="onoff")

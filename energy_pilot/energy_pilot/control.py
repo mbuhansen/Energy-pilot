@@ -191,10 +191,19 @@ class Controller:
         # hand-back waits for it to finish - so the last word on the inverter is "normal", never the old order.
         self._leaving_parts().add(part)
         async with self._lock():
-            want = self.intents().get(part)
+            want = self.intents(letting_go=True).get(part)
             if want:
                 calls = self._with_owner(part, self.calls(part, {**want, "intent": "normal"}) + self._restore(part, "normal"))
-                await self._hand_back_send(part, calls, self.__dict__.pop("_owner_calls", None))
+                await self._hand_back_or_later(part, calls, self.__dict__.pop("_owner_calls", None))
+
+    async def _hand_back_or_later(self, part: str, calls: list[dict[str, Any]], owner: list[dict[str, Any]] | None) -> None:
+        """In an Axle event the way back waits until it ends (finish_hand_back sends it then): Axle runs the battery
+        meanwhile, and Energy Pilot's own order was let go of when the event began."""
+        if self.axle_hold(part):
+            # the owner's own settings are read again when it is sent (Axle may change them meanwhile)
+            self._due_set(part, {"calls": calls, "owner_retry": True, "since": time.time(), "tries": 0, "next": 0})
+            return
+        await self._hand_back_send(part, calls, owner)
 
     # ---------- the owner's own settings: written down at takeover, put back when Energy Pilot lets go ----------
 
@@ -231,8 +240,8 @@ class Controller:
             values = {}
             for e, _kind in self._owned_controls(part):
                 st = (self.ha.states.get(e) or {}).get("state")
-                if st not in (None, "", "unknown", "unavailable"):
-                    values[e] = st
+                if st not in (None, "", "unknown", "unavailable") and self._owner_values({"values": {e: st}}):
+                    values[e] = st  # (a selling setpoint or a limit of 0 left by Energy Pilot isn't the owner's)
             regs = self.regs_for(part) if self.is_battery(part) else None
             raw: dict[str, int] = {}
             if regs:
@@ -278,6 +287,35 @@ class Controller:
                     continue
         return out
 
+    @classmethod
+    def _safe_back(cls, calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """A way back never sells or stops charging: a grid setpoint below 0 is written as 0, a charge/discharge
+        limit of 0 left out (the inverter keeps the normal one)."""
+        out = []
+        for c in calls:
+            d = c.get("data") or {}
+            e, v = str(d.get("entity_id") or ""), d.get("value")
+            if c.get("service") == "set_value" and _negative(e, v):
+                c = {**c, "data": {**d, "value": 0}}
+            elif c.get("service") == "set_value" and re.search(r"max(imum)?_(dis)?charge_(power|current)", e) and _num(v) == 0:
+                continue
+            out.append(c)
+        return out
+
+    @staticmethod
+    def _owner_values(snap: dict[str, Any]) -> dict[str, Any]:
+        """The owner's values as they may be put back: never one that is Energy Pilot's own order left from before (a
+        grid setpoint selling, a charge or discharge limit of 0 from a hold) - those would sell the battery or stop it
+        charging after letting go (#86). Such a control simply gets the normal value."""
+        out = {}
+        for e, v in (snap.get("values") or {}).items():
+            if _negative(e, v):
+                continue
+            if re.search(r"max(imum)?_(dis)?charge_(power|current)", e) and _num(v) == 0:
+                continue
+            out[e] = v
+        return out
+
     def _with_owner(self, part: str, calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """The way back: "normal", but where the owner had a setting of their own, theirs instead - never both for
         the same control (they would fight over it)."""
@@ -285,7 +323,7 @@ class Controller:
         if not snap:
             return calls
         owner = self._clamp(self._owner_back(part))
-        mine = ({(c.get("data") or {}).get("entity_id") for c in owner} | set(snap.get("values") or {})) - {None}
+        mine = ({(c.get("data") or {}).get("entity_id") for c in owner} | set(self._owner_values(snap))) - {None}
         addrs = {(c.get("data") or {}).get("address", (c.get("data") or {}).get("register")) for c in owner if c.get("domain") == "solarman"}
         keep = [c for c in calls if (c.get("data") or {}).get("entity_id") not in mine
                 and not (c.get("domain") == "solarman" and (c.get("data") or {}).get("address", (c.get("data") or {}).get("register")) in addrs)]
@@ -296,10 +334,11 @@ class Controller:
         """The calls that put the owner's settings back, in the order the profile sets a whole programme (entities
         and registers together). When anything differs, all of it is written: SolarAssistant puts its own time slot
         over a Growatt's when the mode changes, so a slot that looked right before can be gone after."""
+        self.__dict__.setdefault("_owner_missing", set()).discard(part)
         snap = (self.ov.settings.get("owner_settings") or {}).get(part)
         if not snap:
             return []
-        values, raw = snap.get("values") or {}, dict(snap.get("regs") or {})
+        values, raw = self._owner_values(snap), dict(snap.get("regs") or {})
         regs = self.regs_for(part) if self.is_battery(part) else None
         if raw and (not snap.get("device") or not regs or regs.get("device") != snap["device"]):
             _LOGGER.warning("%s: the inverter changed since - its registers are not put back", part)
@@ -318,8 +357,13 @@ class Controller:
                 continue
             e, v = key, values.get(key)
             now = (self.ha.states.get(e) or {}).get("state")
-            if v is None or now in (None, "unavailable"):
-                continue  # gone: nothing to write it to
+            if v is None:
+                continue
+            if now in (None, "unavailable"):
+                # away right now: the hand-back isn't confirmed (the owner's value is written when it is back -
+                # the snapshot isn't forgotten while a control is missing)
+                self.__dict__.setdefault("_owner_missing", set()).add(part)
+                continue
             dom = e.split(".")[0]
             try:
                 same = abs(float(now) - float(v)) < 1e-6 if dom == "number" else str(now) == str(v)
@@ -354,6 +398,9 @@ class Controller:
         """Send a battery's way back to normal. When the inverter doesn't take it (Solarman drops a write, the link
         is down) it's kept - also over a restart - and tried again every minute (finish_hand_back): a battery is never
         left charging from the grid or selling after Energy Pilot let go."""
+        calls = self._safe_back(calls)
+        owner = self._safe_back(owner) if owner else owner
+        normal_calls = calls
         res = await self._send(calls)
         if owner:
             # The owner's programme: every step, in its order - not only what differs now (a Growatt's mode change
@@ -361,12 +408,19 @@ class Controller:
             res2 = await self._send(owner, force=True)
             res = res if res != "ok" else res2
             calls = calls + owner
-        if res == "ok":
+        missing = part in self.__dict__.get("_owner_missing", set())
+        if res == "ok" and missing:
+            # Normal is back, but one of the owner's own controls was away: kept, and put back when it returns
+            _LOGGER.info("%s: back to normal - an owner setting waits for its control to be back", part)
+            self._due_set(part, {"calls": [], "owner_retry": True, "since": time.time(), "tries": 1, "next": time.time() + 60})
+        elif res == "ok":
             self._due_set(part, None)
             self._owner_done(part)  # put back: the next takeover writes down a fresh one
         elif calls:
             _LOGGER.warning("%s: back to normal not confirmed (%s) - tried again every minute", part, res)
-            self._due_set(part, {"calls": calls, "since": time.time(), "tries": 1, "next": time.time() + 60})
+            # the owner's own settings are read again at each try - one away now is written when it is back
+            self._due_set(part, {"calls": normal_calls, "owner_retry": bool(owner) or missing, "since": time.time(), "tries": 1,
+                                 "next": time.time() + 60})
         return res
 
     async def finish_hand_back(self) -> None:
@@ -378,13 +432,20 @@ class Controller:
             async with self._lock():
                 d = (self.ov.settings.get("hand_back_due") or {}).get(part)  # read again: it may have changed meanwhile
                 now_t = time.time()
-                if (not isinstance(d, dict) or not d.get("calls") or self.mode(part) == "control"
+                if (not isinstance(d, dict) or not (d.get("calls") or d.get("owner_retry")) or self.mode(part) == "control"
                         or now_t - float(d.get("since") or 0) > self.HAND_BACK_GIVE_UP_S):
                     self._due_set(part, None)  # controlled again (its round sets it), or given up after a day
                     continue
-                if part in getattr(self, "testing", set()) or part in self._leaving_parts() or now_t < float(d.get("next") or 0):
-                    continue
-                res = await self._send(d["calls"])
+                if (part in getattr(self, "testing", set()) or part in self._leaving_parts() or now_t < float(d.get("next") or 0)
+                        or self.axle_hold(part)):
+                    continue  # (in an Axle event: put back when it ends)
+                calls = self._safe_back(d.get("calls") or [])  # (one kept by an older version may hold a sale)
+                if d.get("owner_retry"):
+                    self.__dict__.setdefault("_owner_missing", set()).discard(part)
+                    calls = calls + self._clamp(self._owner_back(part))  # read again: what is back now is written
+                res = await self._send(calls, force=bool(d.get("owner_retry"))) if calls else "ok"
+                if res == "ok" and part in self.__dict__.get("_owner_missing", set()):
+                    res = "waiting"  # still a control away
                 if res == "ok":
                     _LOGGER.info("%s: back to normal now confirmed", part)
                     self._due_set(part, None)
@@ -416,7 +477,15 @@ class Controller:
         f = self.ov.flow() or {}
         soc = _num(f.get("soc"))
         eng = getattr(self, "engine", None)
-        bat = eng.settings() if eng and part == "battery" else None
+        # The same rules for every battery (bat2, bat3 … too): each by its own level where it is known
+        bat = eng.settings() if eng and self.is_battery(part) else None
+        packs = f.get("batteries") or []
+        if packs:
+            try:
+                own = _num(packs[0 if part == "battery" else int(part[3:]) - 1].get("soc"))
+            except (ValueError, IndexError, AttributeError):
+                own = None
+            soc = own if own is not None else soc
         gone = getattr(self.ov, "gone_roles", lambda: {})() if hasattr(self.ov, "gone_roles") else {}
         if intent not in ("hold", "charge", "export"):
             why = f"unknown order {intent!r}"
@@ -444,7 +513,7 @@ class Controller:
                     why = "selling from the battery is turned off"
                 elif soc <= bat.min_soc:
                     why = "at its lowest level"
-            if why is None:
+            if why is None and part == "battery":  # (the power limits are the main battery's)
                 cap_kw = bat.max_charge_kw if intent == "charge" else bat.max_discharge_kw
                 if (pw := _num(ctx.get("power_w"))) is not None:
                     ctx["power_w"] = round(min(max(pw, 0.0), cap_kw * 1000))
@@ -498,8 +567,8 @@ class Controller:
             return "no_profile"
         if self.is_battery(part) and adapters.missing(self.check(part)):
             return "missing_controls"
-        if self.is_battery(part) and getattr(self, "axle_off", False):
-            return "grid_event"  # Axle runs the battery in its grid event (axle.py): nothing is sent until it ends
+        if self.is_battery(part) and supplier_runs_battery(self.ha.states):
+            return "supplier"  # Octopus Intelligent Flux runs the battery itself: two at once would fight
         if self.is_battery(part) and self.ov.settings.get("offgrid"):
             return "offgrid"  # no grid to charge from: the inverter runs the battery, the engine runs the generator
         if part == "generator" and not self.ov.role("generator_switch"):
@@ -1208,7 +1277,8 @@ class Controller:
             return []  # nothing runs now: the battery as normal until the next step begins
         return out
 
-    def intents(self) -> dict[str, dict[str, Any]]:
+    def intents(self, letting_go: bool = False) -> dict[str, dict[str, Any]]:
+        """letting_go: a hand-back with no plan yet (just after a start) still gets the battery's way back to normal."""
         res = (self.engine.result or {}) if self.engine else {}
         out: dict[str, dict[str, Any]] = {}
         f = self.ov.flow()
@@ -1221,7 +1291,7 @@ class Controller:
             expired = not live
             b = {**b, "steps": live}
         no_plan = not (b and b.get("steps"))
-        if (expired or (no_plan and (getattr(self.ov, "price_info", None) or {}).get("none"))
+        if (expired or (no_plan and letting_go) or (no_plan and (getattr(self.ov, "price_info", None) or {}).get("none"))
                 or (no_plan and f.get("soc") is None and ((getattr(self, "last", None) or {}).get("battery") or {}).get("intent") not in (None, "normal"))) \
                 and self.engine:
             # No prices anywhere, so no plan: the battery isn't left in its last order (a grid charge would run on
@@ -1263,7 +1333,7 @@ class Controller:
                 # The plan counted on what the house was expected to use; the oven and the kettle on at once can take
                 # the house over the import limit (the main fuse, a contract's cap) while the battery charges. The
                 # charge gives way to what the house really uses now - the car's charging does the same (carspeed.py).
-                ev_apart = 0.0 if (self.engine and self.engine.ev_in_house()) else float(f.get("ev") or 0.0)
+                ev_apart = float(f.get("ev") or 0.0)  # flow() takes the car out of the house's sensor: always added
                 use_kw = max(0.0, float(f.get("house") or 0.0) + ev_apart - float(f.get("pv") or 0.0)) / 1000
                 room = bat.import_limit_kw - use_kw - 0.2  # a little margin for the next minute
                 if room < charge_kw:
@@ -1293,7 +1363,7 @@ class Controller:
                     export_w = int(round(max(0.0, charge_kw * 1000 - net) / 100) * 100)
             out["battery"] = {"intent": intent, "ctx": {
                 "grid_charge": bool(bat.grid_charge), "min_soc": round(bat.min_soc), "soc": round(max(f["soc"] or bat.min_soc, bat.min_soc)), "soc_floor": int(max(f["soc"] or bat.min_soc, bat.min_soc)), "target": round(b.get("target") or step["soc"]),
-                "rate": round(100 * charge_kw / bat.max_charge_kw), "power_w": round(charge_kw * 1000),
+                "rate": round(100 * charge_kw / ((bat.max_discharge_kw if intent == "export" else bat.max_charge_kw) or 1)), "power_w": round(charge_kw * 1000),
                 "max_power_w": round(bat.max_discharge_kw * 1000), "max_charge_w": round(bat.max_charge_kw * 1000),
                 "power_kw": round(charge_kw, 2), "max_charge_kw": round(bat.max_charge_kw, 2), "max_power_kw": round(bat.max_discharge_kw, 2), "export_w": export_w,
                 "device_id": getattr(self, "battery_device", None) or "", "serial": getattr(self, "battery_serial", "") or "",
@@ -1352,7 +1422,7 @@ class Controller:
             if reserve is not None:
                 st["batt_sun_w"] = reserve  # only the sun can fill it: it gets the sun first (what it takes - battfull.py)
             st["phase_room_a"] = getattr(self.ov, "phase_room_a", lambda: None)()  # the main fuse per phase (carspeed.py)
-            st["min_a"] = adapters.lowest_amps(getattr(self, "entities", {}).get("car", []), getattr(getattr(self, "ha", None), "states", {}))
+            st["min_a"] = self.min_amps("car")
             st.update(self._phase_settings("car", st))
             d = decide(f, st, hour in planned, manual, need, self._sun_on and self._short_ok("car"))
             self._sun_on, self.car_why = d["sun"], d["why"]
@@ -1481,7 +1551,7 @@ class Controller:
             cs = {**st, "charger_kw": kw, "charger_phases": c.get("phases"),
                   "peak_kw": (self.engine.power_tariff() or {}).get("limit_kw") if getattr(self, "engine", None) else None,
                   "ev_follow_sun": c.get("follow_sun", st.get("ev_follow_sun", bool(self.ov.role("pv_power")))), "onoff": self.onoff(part),
-                  "min_a": adapters.lowest_amps(getattr(self, "entities", {}).get(part, []), getattr(getattr(self, "ha", None), "states", {}))}
+                  "min_a": self.min_amps(part)}
             cs["ev_mode"] = c.get("mode")  # each charger's own Cheapest/Sun choice
             if reserve is not None:
                 cs["batt_sun_w"] = reserve  # the same sun kept for the house battery as for charger 1
@@ -1586,6 +1656,11 @@ class Controller:
                 d["value"] = int(v) if float(v).is_integer() else v
         return calls
 
+    def axle_hold(self, part: str) -> bool:
+        """Axle runs the batteries in its grid event (axle.py): no order is sent, kept alive or set back until it
+        ends. Not a block: letting go (shadow, a stop) still works - it is put off until the event ends."""
+        return self.is_battery(part) and bool(getattr(self, "axle_off", False))
+
     def _axle(self) -> None:
         """An Axle grid event running: let go of the batteries; when it ends, everything is written again at once."""
         from . import axle
@@ -1602,11 +1677,31 @@ class Controller:
                 self.last.pop(p, None)
         elif off and not w.was:
             _LOGGER.info("Axle grid event - Energy Pilot lets go of the battery until it ends")
+            self._axle_start = True  # its own order (often a charge before the event) is put back to normal first
         w.was = self.axle_off = off
+
+    async def _axle_begin(self) -> None:
+        """An Axle event has begun: Energy Pilot's last order is put back to normal once, so a forced charge or sale
+        isn't left fighting Axle - then nothing is sent until the event ends."""
+        if not self.__dict__.pop("_axle_start", False):
+            return
+        wants = self.intents(letting_go=True)
+        async with self._lock():
+            for part in ["battery", *self.bat_parts()]:
+                prev = self.last.get(part) or {}
+                if (self.mode(part) != "control" or self.blocked(part) or prev.get("intent") in (None, "normal")
+                        or part in getattr(self, "testing", set()) or not (want := wants.get(part))):
+                    continue
+                res = await self._send(self.calls(part, {**want, "intent": "normal"}) + self._restore(part, "normal"), part=part)
+                if res == "ok":
+                    self.last.pop(part, None)
+                else:
+                    self._axle_start = True  # not taken: tried again next minute
 
     async def tick(self, parts: tuple[str, ...] | None = None) -> None:
         testing = getattr(self, "testing", set())
         self._axle()
+        await self._axle_begin()
         for part, want in self.intents().items():
             if part in testing or (part.startswith("car") and "car" in testing):
                 continue  # the test drives it now (selftest.py)
@@ -1617,7 +1712,7 @@ class Controller:
             mode = self.mode(part)
             if mode == "off":
                 continue
-            if mode == "control" and part in (self.ov.settings.get("owner_pending") or []):
+            if mode == "control" and part in (self.ov.settings.get("owner_pending") or []) and not self.axle_hold(part):
                 await self._owner_snapshot(part)
             prev = self.last.get(part)
             if self.is_battery(part):
@@ -1643,9 +1738,12 @@ class Controller:
                         self.drift[part] = [d for d in self.drift.get(part, []) if now_t - d[0] < 3600] + [(now_t, e) for e in moved]
                     due = True
             if not (changed or due):
+                if prev is not None and mode == "control" and not self.axle_hold(part):
+                    prev["planned"] = time.time()  # the round still wants this order: keep() may keep it alive
                 continue
             entry = {"t": time.time(), "intent": want["intent"], "ctx": want["ctx"], "calls": calls, "mode": mode}
-            if mode == "control" and not self.blocked(part):
+            if mode == "control" and not self.blocked(part) and not self.axle_hold(part):
+                entry["planned"] = entry["t"]
                 restored = self._restore(part, want["intent"])
                 calls = calls + restored
                 entry["calls"] = calls
@@ -1682,7 +1780,7 @@ class Controller:
                     if left != (self.ov.settings.get("restore_values") or {}):
                         self.ov.save({"restore_values": left})
             elif mode == "control":
-                entry["blocked"] = self.blocked(part)
+                entry["blocked"] = self.blocked(part) or ("grid_event" if self.axle_hold(part) else None)
             self.last[part] = entry
             if changed:
                 self.log.setdefault(part, deque(maxlen=60)).appendleft(entry)
@@ -1854,8 +1952,10 @@ class Controller:
             prof = self._prof(part)
             prev = self.last.get(part)
             if (not prof.get("reassert_s") or not prev or prev.get("mode") != "control" or "result" not in prev
-                    or self.mode(part) != "control" or self.blocked(part) or self._lock().locked()):
+                    or self.mode(part) != "control" or self.blocked(part) or self.axle_hold(part) or self._lock().locked()):
                 continue
+            if prev.get("intent") not in (None, "normal") and now_t - float(prev.get("planned") or prev["t"]) > 900:
+                continue  # an order the round hasn't confirmed for 15 minutes isn't kept alive: the round decides again
             if prev.get("intent") not in (None, "normal") and hasattr(self.ov, "gone_roles") and self.ov.gone_roles():
                 continue  # a chosen sensor is gone: the round puts the battery to normal (_guard), the old order isn't kept
             ids = {c["data"].get("entity_id") for c in prev["calls"] if isinstance(c["data"].get("entity_id"), str)}
@@ -1898,7 +1998,10 @@ class Controller:
     async def _send(self, calls: list[dict[str, Any]], force: bool = False, part: str | None = None) -> str:
         """Send the calls - only those whose value isn't already set (some links, like Solarman, drop writes now
         and then, so fewer writes is safer), or all of them when forced. A value that didn't stick is sent once more."""
-        todo = list(calls) if force else [c for c in calls if not self._matches(c)]
+        # Forced: everything again - but never a switch already as wanted: turning an OCPP charger's "charge control"
+        # on while it charges is a remote start the charger refuses (#88), and an on/off already there changes nothing
+        todo = [c for c in calls if not (c.get("service") in ("turn_on", "turn_off") and self._matches(c) is True)] if force \
+            else [c for c in calls if not self._matches(c)]
         orig = list(todo)
         todo = await self._fresh_bits(orig)
         dropped = len(orig) - len(todo)  # a shared register that couldn't be read first: not written, and not "ok"
@@ -1995,11 +2098,17 @@ class Controller:
             state = (self.ha.states.get(e) or {}).get("state")
             return None if state not in ("on", "off") else state == c["service"][5:]  # a switch already on/off: not sent again
         want = data.get("option", data.get("value"))
+        if want is None and "time" in data and isinstance(e, str) and e in self.ha.states:
+            return str(self.ha.states[e].get("state"))[:5] == str(data["time"])[:5]  # a time window: "02:00" is "02:00:00"
         if not isinstance(e, str) or want is None or e not in self.ha.states:
             return None
         state = self.ha.states[e].get("state")
         try:
-            return abs(float(state) - float(want)) <= 0.6
+            # Within half a step of the control: a % or W value rounded by the inverter is the same - but a kW power
+            # (Fox ESS: 1.5 → 1.0) is a real change, not skipped as if it were (it was "same" within 0.6 before).
+            step = _num(self.ha.states[e].get("attributes", {}).get("step")) or 0.0
+            tol = step * 0.51 if step > 0 else (0.6 if abs(float(want)) >= 20 else 0.05)
+            return abs(float(state) - float(want)) <= max(tol, 1e-6)
         except (TypeError, ValueError):
             return str(state) == str(want)
 
@@ -2029,7 +2138,7 @@ class Controller:
         f = self.ov.flow()
         prev = self.last.get("battery")
         if (self.mode("battery") == "control" and "battery" not in self.testing and prev and prev.get("result") == "ok"
-                and not self.blocked("battery") and not self.bat_parts() and now_t >= self.safe_until.get("battery", 0)):
+                and not self.blocked("battery") and not self.axle_hold("battery") and not self.bat_parts() and now_t >= self.safe_until.get("battery", 0)):
             if self._opposite(prev["intent"], f):
                 since = self._wrong.setdefault("battery", now_t)
                 if now_t - since >= self.WRONG_S and now_t - prev["t"] >= self.WRONG_S:
@@ -2076,11 +2185,12 @@ class Controller:
         ended gives the battery back within the minute too."""
         was = getattr(self, "axle_off", False)
         self._axle()
+        await self._axle_begin()
         if was and not self.axle_off and self.mode("battery") == "control":
-            await self.tick(("battery",))
+            await self.tick(("battery", *self.bat_parts()))
             return
         prev = self.last.get("battery")
-        if (not prev or prev.get("result") != "ok" or self.mode("battery") != "control" or self.blocked("battery")
+        if (not prev or prev.get("result") != "ok" or self.mode("battery") != "control" or self.blocked("battery") or self.axle_hold("battery")
                 or "battery" in getattr(self, "testing", set()) or time.time() - prev["t"] < 60 or self._lock().locked()):
             return
         if any(self._matches(c) is False for c in prev.get("calls") or []):
@@ -2144,10 +2254,17 @@ class Controller:
         """Energy Pilot is stopping (an update, a restart, the app turned off): every battery it controls is put back
         to normal, so no order is left standing while it's away. The modes are kept - it takes over again when it's
         back. Quick: no read-back, at most `budget_s` seconds (the Supervisor kills the app soon after asking)."""
-        wants = self.intents()
+        parts = [p for p in ["battery", *self.bat_parts()] if self.mode(p) == "control"]
+        self._leaving_parts().update(parts)  # a round sending right now gives way: it can't put its order back after this
+        try:  # and a write already on its way is waited for (briefly), so "normal" is the last word
+            await asyncio.wait_for(self._lock().acquire(), timeout=min(5.0, budget_s / 2))
+            self._lock().release()
+        except (asyncio.TimeoutError, RuntimeError):
+            pass
+        wants = self.intents(letting_go=True)
         calls = []
-        for part in ["battery", *self.bat_parts()]:
-            if self.mode(part) == "control" and not self.blocked(part) and (want := wants.get(part)):
+        for part in parts:
+            if not self.blocked(part) and not self.axle_hold(part) and (want := wants.get(part)):
                 calls += self.calls(part, {**want, "intent": "normal"}) + self._restore(part, "normal")
         todo = [c for c in calls if not self._matches(c)]
         end = time.time() + budget_s
@@ -2168,11 +2285,11 @@ class Controller:
         leaving = {p for p in self.parts() if self.mode(p) == "control"}
         self._leaving_parts().update(leaving)  # a round writing now gives way (see hand_back)
         async with self._lock():
-            wants = self.intents()
+            wants = self.intents(letting_go=True)
             for part in ["battery", *self.bat_parts()]:
                 if part in leaving and not self.blocked(part) and (want := wants.get(part)):
                     calls = self._with_owner(part, self.calls(part, {**want, "intent": "normal"}) + self._restore(part, "normal"))
-                    await self._hand_back_send(part, calls, self.__dict__.pop("_owner_calls", None))
+                    await self._hand_back_or_later(part, calls, self.__dict__.pop("_owner_calls", None))
         for part in ["car", *self.car_parts()]:
             if part in leaving and not self.blocked(part):
                 calls = self._clamp(self._with_owner(part, self._charger_hand_back(part))) + (self.__dict__.pop("_owner_calls", None) or [])
@@ -2190,17 +2307,57 @@ class Controller:
         these by itself. None: nothing to guard (not controlling, or already normal)."""
         if not self.is_battery(part) or self.mode(part) != "control" or self.blocked(part) or not want:
             return None
-        if not (adapters.PROFILES.get(self.profile_key(part) or "") or {}).get("guard"):
-            return None  # only where "normal" is the same few plain settings every time (not a Victron setpoint, a
-            # Deye register word or a power that follows the house): there sending it blind is safe
+        if not self.guardable(part) or self.axle_hold(part):
+            return None  # (in an Axle event Axle runs it: never set back behind its back)
         sent = (getattr(self, "last", None) or {}).get(part) or {}
         if want.get("intent") == "normal" and (not sent or (sent.get("intent") == "normal" and sent.get("result") == "ok")):
             return None  # normal, and normal was what was sent last - and taken
         try:
-            calls = self.calls(part, {**want, "intent": "normal"})
+            # (a grid setpoint left selling goes back to 0 too - Victron; never a sale or a charge limit of 0)
+            calls = self._safe_back(self.calls(part, {**want, "intent": "normal"}) + self._restore(part, "normal"))
         except Exception:  # noqa: BLE001 - no way back worked out: nothing to send
             return None
+        plain = {("number", "set_value"), ("select", "select_option"), ("switch", "turn_on"), ("switch", "turn_off")}
+        if any((c.get("domain"), c.get("service")) not in plain for c in calls):
+            return None  # a register or a service: not sent blind
         return [{"domain": c["domain"], "service": c["service"], "data": c.get("data") or {}} for c in calls] or None
+
+    def proven(self, key: str | None) -> dict[str, Any] | None:
+        """How the profile does in other homes (their newest self-test, shared anonymously): only tests made with
+        the profile as it is now. Proven: passed in PROVEN_HOMES homes, with at most one in four failing."""
+        t = ((self.ov.settings.get("community") or {}).get("tested") or {}).get(key or "")
+        if not t:
+            return None
+        runs = t.get("runs")
+        if not isinstance(runs, list):
+            return t  # an older server: its totals as before
+        since = _ver((adapters.PROFILES.get(key or "") or {}).get("changed") or TESTS_FROM)
+        now = [r for r in runs if isinstance(r, list) and len(r) == 2 and _ver(r[0]) >= since]
+        ok = sum(1 for r in now if r[1])
+        bad = len(now) - ok
+        return {**{k: v for k, v in t.items() if k != "runs"}, "ok": ok, "n": len(now),
+                "proven": ok >= PROVEN_HOMES and bad * 3 <= ok}  # (at most one in four failing)
+
+    def min_amps(self, part: str) -> int | None:
+        """The lowest current this charger and car keep charging at: the charger's own minimum, or what the self-test
+        found (a car that stops at 6 A, and the charger then won't start again until it is plugged in anew - #89)."""
+        own = adapters.lowest_amps(getattr(self, "entities", {}).get(part, []), getattr(getattr(self, "ha", None), "states", {}))
+        learned = (self.ov.settings.get("car_min_a") or {}).get(part) if isinstance(self.ov.settings.get("car_min_a"), dict) else None
+        vals = [int(v) for v in (own, learned) if isinstance(v, (int, float))]
+        return max(vals) if vals else None
+
+    def guardable(self, part: str) -> bool:
+        """Home Assistant may put this battery back to normal by itself if Energy Pilot stops answering (the
+        integration's guard): every inverter whose "normal" is a few plain settings - not one written by register,
+        through a service, or with a power that follows the house (sent blind later it could be wrong). A profile
+        can say no with "guard": False."""
+        prof = adapters.PROFILES.get(self.profile_key(part) or "") or {}
+        if prof.get("guard") is not None:
+            return bool(prof["guard"])
+        normal = prof.get("normal") or []
+        if not normal or "{house_w}" in str(normal) or self.regs_for(part):
+            return False
+        return all(kind in ("number", "select", "on", "off", "grid") for _pat, kind, _v in normal)
 
     def guarded(self) -> bool:
         """The integration asked in with the guard on within the last two minutes."""
@@ -2228,7 +2385,7 @@ class Controller:
             if (fb := self.fallback(part, want)) is not None:
                 out[part]["fallback"] = fb
             if self.is_battery(part):
-                out[part]["guardable"] = bool((adapters.PROFILES.get(self.profile_key(part) or "") or {}).get("guard"))
+                out[part]["guardable"] = self.guardable(part)
             if part.startswith("bat"):
                 key = self.profile_key(part)
                 prof = adapters.PROFILES.get(key or "") or {}
@@ -2249,13 +2406,44 @@ class Controller:
                           "devices": getattr(self, "control_devices", []), "device_chosen": self.ov.settings.get("battery_control_device"),
                           "hints": self.hints(),
                           # how many other installations with this profile have run the self-test (telemetry.py)
-                          "community": ((self.ov.settings.get("community") or {}).get("tested") or {}).get(key or "")}
+                          "community": self.proven(key)}
+        if key != "custom" and not out["profile"]["tested"] and (out["profile"]["community"] or {}).get("proven"):
+            out["profile"]["tested"] = True  # passed in enough homes with the profile as it is now
         # For "Chosen by you": every control in Home Assistant - the inverter's own first - not only the device
         # the battery level was found on (that could be the wrong one, e.g. a car).
         own = set(self.entities["battery"])
         everything = [e for e in self.ha.states if e.split(".")[0] in ("select", "number", "switch", "button", "time", "script")]
         out["profile"]["all_controls"] = sorted(own) + sorted(e for e in everything if e not in own)
         return out
+
+
+# Tests count from this version on (the control rework): earlier failures, fixed since, don't count against a brand.
+# A profile changed later counts from its own version (adapters' "changed").
+TESTS_FROM = "0.134.0"
+PROVEN_HOMES = 3
+
+
+def _ver(v: Any) -> tuple:
+    try:
+        return tuple(int(x) for x in str(v).split(".")[:3])
+    except ValueError:
+        return (0,)
+
+
+def supplier_runs_battery(states: dict[str, Any]) -> bool:
+    """A supplier that steers the home battery by itself is on the tariff: Octopus Intelligent Flux (its tariff code,
+    "INTELLI-FLUX", in the Octopus Energy integration). Then Energy Pilot plans and shows, but never writes the
+    battery - as with another system planning it."""
+    for e, st in states.items():
+        if not e.startswith(("sensor.octopus_energy_", "event.octopus_energy_")):
+            continue
+        if (st or {}).get("state") in (None, "unavailable", "unknown"):
+            continue  # an old meter's entity keeps its tariff: only a live one counts
+        a = (st or {}).get("attributes") or {}
+        for k in ("tariff", "tariff_code"):
+            if "INTELLI-FLUX" in str(a.get(k) or "").upper():
+                return True
+    return False
 
 
 def _num(v: Any) -> float | None:
@@ -2268,7 +2456,7 @@ def _num(v: Any) -> float | None:
 
 def _negative(entity: str, value: Any) -> bool:
     """A grid setpoint below 0: the inverter sells to the grid."""
-    if not entity.startswith("number.") or not re.search(r"grid_set_?point|acpowersetpoint", entity):
+    if not entity.startswith("number.") or not re.search(r"grid_set_?point|acpowersetpoint|ac_power_set_?point", entity):
         return False
     try:
         return float(value) < 0

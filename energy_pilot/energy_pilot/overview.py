@@ -68,6 +68,7 @@ NOTES = {  # a short line under "Right now" when something automatic changes the
     "nl": {"away": "Niemand thuis – het plan rekent op weinig verbruik tot er iemand terug is", "cold": "De batterij is koud en laadt langzamer – het plan houdt er rekening mee", "power_down": "Octopus-sessie aangemeld – de batterij houdt stroom ervoor vast", "axle": "Axle-netevent – de batterij is er vol voor, en Axle stuurt hem tijdens het event", "axle_import": "Axle-afname-event – stroom is in die tijd gratis, de batterij laadt", "power_up": "Gratis stroom van Octopus – de batterij en de auto laden in die tijd"},
     "sv": {"away": "Ingen hemma – planen räknar med låg förbrukning tills någon är tillbaka", "cold": "Batteriet är kallt och laddar långsammare – planen tar hänsyn till det", "power_down": "Octopus-session anmäld – batteriet sparar el till den", "axle": "Axle-nätevent – batteriet är fullt till det, och Axle styr det under eventet", "axle_import": "Axle-importevent – elen är gratis under den tiden, och batteriet laddar", "power_up": "Gratis el från Octopus – batteriet och bilen laddar under den tiden"},
     "nb": {"away": "Ingen hjemme – planen regner med lavt forbruk til noen er tilbake", "cold": "Batteriet er kaldt og lader saktere – planen tar hensyn til det", "power_down": "Octopus-økt påmeldt – batteriet sparer strøm til den", "axle": "Axle-nettevent – batteriet er fullt til det, og Axle styrer det under eventet", "axle_import": "Axle-importevent – strømmen er gratis i den tiden, og batteriet lader", "power_up": "Gratis strøm fra Octopus – batteriet og bilen lader i den tiden"},
+    "it": {"away": "Nessuno a casa – il piano conta su consumi bassi finché qualcuno non rientra", "cold": "La batteria è fredda e si carica più lentamente – il piano ne tiene conto", "power_down": "Sessione Octopus confermata – la batteria tiene energia da parte per quel momento", "axle": "Evento di rete Axle – la batteria sarà piena e durante l'evento la gestisce Axle", "axle_import": "Evento di prelievo Axle – in quel periodo l'energia è gratis e la batteria si carica", "power_up": "Energia gratis da Octopus – in quel periodo si caricano la batteria e l'auto"},
 }
 
 DECISIONS = {
@@ -133,6 +134,15 @@ DECISIONS = {
         "SELL_SUN": ("Selger solen – det gir mer enn å lagre den", "export"),
         "NOOP": ("Alt går som planlagt", "hold"),
         "CAR_HELP": ("Batteriet hjelper bilen – det fylles igjen før huset trenger det", "discharge"), "CAR_GRID": ("Bilen lader fra nettet – batteriet spares til huset", "hold"),
+    },
+    "it": {
+        "FREE_DISCHARGE": ("La batteria alimenta la casa", "discharge"), "DISCHARGE": ("La batteria alimenta la casa", "discharge"),
+        "FREE_CHARGE": ("La batteria si sta caricando", "charge"), "CHARGE": ("La batteria si sta caricando", "charge"),
+        "GRID_CHARGE": ("Carica la batteria con energia a basso prezzo", "grid"), "FREE_GRID_CHARGE": ("Carica la batteria con energia a basso prezzo", "grid"),
+        "FREE_HOLD": ("Tiene l'energia da parte per dopo", "hold"), "FREE_EXPORT": ("Vende energia dalla batteria", "export"), "HOLD": ("Tiene l'energia da parte per dopo", "hold"),
+        "SELL_SUN": ("Vende il sole – rende più che accumularlo", "export"),
+        "NOOP": ("Tutto procede secondo il piano", "hold"),
+        "CAR_HELP": ("La batteria aiuta l'auto – si riempie di nuovo prima che serva alla casa", "discharge"), "CAR_GRID": ("L'auto si carica dalla rete – la batteria resta per la casa", "hold"),
     },
 }
 
@@ -210,7 +220,7 @@ class Overview:
                          # more cars than chargers (carlist.py)
                          "cars", "car_in", "car_in_manual", "car_in_sure",
                          # the self-test and what was mended by itself (selftest.py, autofix.py)
-                         "pd_joined", "selftest", "observed", "auto_test", "auto_tested", "self_tune", "profile_fixes", "test_skipped", "autofix_log", "autofix_ignore", "role_scale", "price_scale", "last_report",
+                         "pd_joined", "selftest", "observed", "auto_test", "auto_tested", "self_tune", "profile_fixes", "test_skipped", "autofix_log", "autofix_ignore", "role_scale", "role_scale_for", "price_scale", "price_scale_for", "grid_sign_kept", "ev_ready_own", "alerts_to", "car_min_a", "last_report",
                          # learning together (telemetry.py)
                          "install_id", "first_seen", "first_control", "share_anonymous", "share_hours", "companion_snooze", "telemetry_sent", "hours_sent_day", "community", "community_ignore", "replies", "replies_seen", "last_error", "replies_hidden", "replies_shown",
                          # the update card (telemetry.py)
@@ -248,10 +258,26 @@ class Overview:
 
     def grid_sign_found(self) -> int | None:
         """Found from the house's own balance: with the battery resting, what the grid gives is house - sun."""
+        e_now = self.role("grid_power") if getattr(self, "ha", None) is not None else None
+        if getattr(self, "_grid_votes_for", e_now) != e_now and hasattr(self, "_grid_votes"):
+            self._grid_votes.clear()  # another meter: its own sign is found afresh
+        self._grid_votes_for = e_now
         votes = list(getattr(self, "_grid_votes", []))
         s = sum(votes)
         if len(votes) >= 8 and abs(s) >= 0.6 * len(votes):
-            return 1 if s > 0 else -1
+            found = 1 if s > 0 else -1
+            kept = self.settings.get("grid_sign_kept") or {}
+            if e_now and (kept.get("entity") != e_now or kept.get("sign") != found):
+                try:
+                    self.save({"grid_sign_kept": {"entity": e_now, "sign": found}})  # remembered over a restart
+                except Exception:  # noqa: BLE001
+                    pass
+            return found
+        # Found before a restart, for this same meter: used until the votes are in again (a sunny restart with the
+        # battery busy read a selling meter as buying for hours - and the month's peak with it)
+        kept = self.settings.get("grid_sign_kept") or {}
+        if kept.get("entity") and kept.get("entity") == e_now and kept.get("sign") in (1, -1):
+            return int(kept["sign"])
         # Not found from the balance (no house sensor, say): what the integration is known to do. GoodWe's meter
         # counts selling as plus (a user in New Zealand had to turn it by hand).
         reg = getattr(getattr(self, "controller", None), "_ent_reg", None) or {}
@@ -806,7 +832,7 @@ class Overview:
             dt = dt.astimezone(tz)
             if dt < start or dt >= start + timedelta(days=2):
                 return None
-            key = dt.strftime("%Y-%m-%dT%H")
+            key = dt.strftime("%Y-%m-%dT%H%z")  # with the offset: the two 02:00 hours of the autumn clock change apart
             return hours.setdefault(key, {"t": dt.replace(minute=0, second=0, microsecond=0).isoformat()})
 
         from .pricefeed import collect
@@ -834,7 +860,7 @@ class Overview:
             last = max(prices)
             end = start.replace(hour=0) + timedelta(days=2)  # to the end of tomorrow
             gaps = [t for t in (start + timedelta(hours=i) for i in range(48))
-                    if last < t < end and "price" not in hours.get(t.strftime("%Y-%m-%dT%H"), {})]
+                    if last < t < end and "price" not in hours.get(t.astimezone(tz).strftime("%Y-%m-%dT%H%z"), {})]
             if gaps:
                 eng = self.engine
                 est = eng.price_model.estimate(gaps, eng.weather if eng.weather and eng.weather.hours else None, eng.mixer.share("price"))
@@ -911,13 +937,16 @@ class Overview:
                             h["house"] = round(float(kwh), 2)
                     except (TypeError, ValueError):
                         continue
+        by_hour: dict[str, list[str]] = {}  # the user's own choices are kept by "YYYY-MM-DDTHH" (without the offset)
+        for key in hours:
+            by_hour.setdefault(key[:13], []).append(key)
         for k, v in (self.settings.get("manual") or {}).items():
-            if k in hours:
-                hours[k]["manual"] = v  # the user's own choice for that hour
+            for key in by_hour.get(k, []):
+                hours[key]["manual"] = v  # the user's own choice for that hour
         for part, own in (self.settings.get("car_manual") or {}).items():
             for k, v in (own or {}).items() if isinstance(own, dict) else ():
-                if k in hours:
-                    hours[k].setdefault("car_man", {})[part] = v  # the user's own choice for a car that hour
+                for key in by_hour.get(k, []):
+                    hours[key].setdefault("car_man", {})[part] = v  # the user's own choice for a car that hour
         # The plan shows Energy Pilot's own charging; another system's plan (AppDaemon) is only compared.
         res = (self.engine.result if self.engine else None) or {}
         # For the detailed plan (Plan > Detailed plan): what the battery does, what is bought (+) or sold (-), and the
@@ -987,9 +1016,10 @@ class Overview:
             if (h := slot(datetime.fromisoformat(row["t"]))) is not None and row["kwh"]:
                 h["extra"] = row["kwh"]
                 h["house"] = round(h.get("house", 0.0) + row["kwh"], 2)
-        rows = sorted(hours.values(), key=lambda h: h["t"])
+        rows = sorted(hours.values(), key=lambda h: datetime.fromisoformat(h["t"]))  # in real time (the autumn's two 02:00)
         prices = [p for h in rows if "price" in h for p in (h.get("q") or [h["price"]])]  # the quarters set the scale
-        cheapest = sorted((h for h in rows if "price" in h and h["t"] >= now.replace(minute=0, second=0, microsecond=0).isoformat()),
+        hour_now = now.replace(minute=0, second=0, microsecond=0)
+        cheapest = sorted((h for h in rows if "price" in h and datetime.fromisoformat(h["t"]) >= hour_now),
                           key=lambda h: h["price"])[:3]
         return {"now": now.isoformat(), "hours": rows,
                 "price_min": min(prices) if prices else None, "price_max": max(prices) if prices else None,
@@ -1022,8 +1052,12 @@ class Overview:
         # Without helpers of its own, the car's buttons are Energy Pilot's (its settings); with a list of cars, the
         # ready time and "at most" are the car's in the charger.
         return {"manual": val("ev_manual") == "on" if r["ev_manual"] else bool(self.settings.get("ev_now")),
-                "ready": (car.get("ready") or "") if car else self._ready_hm(val("ev_ready")) if r["ev_ready"] else (self.settings.get("ev_ready") or ""),
-                "cap": (car.get("need_kwh") or 20) if car else _num(st.get(r["ev_cap"])) if r["ev_cap"] else self.settings.get("ev_need_kwh"),
+                # a time set here wins over a sensor that can't be set (evcc's plan time): the user's own choice
+                "ready": (car.get("ready") or "") if car else (self.settings.get("ev_ready_own") or self._ready_hm(val("ev_ready")))
+                if r["ev_ready"] and not str(r["ev_ready"]).startswith("input_datetime.") else self._ready_hm(val("ev_ready")) if r["ev_ready"]
+                else (self.settings.get("ev_ready") or ""),
+                "cap": (car.get("need_kwh") or 20) if car else _num(st.get(r["ev_cap"])) if r["ev_cap"] and str(r["ev_cap"]).startswith("input_number.")
+                else (self.settings.get("ev_need_kwh") if r["ev_cap"] is None or self.settings.get("ev_need_kwh") is not None else _num(st.get(r["ev_cap"]))),
                 "car": carlist.view(self.settings, "car"),
                 "cap_max": ((st.get(r["ev_cap"]) or {}).get("attributes") or {}).get("max") if r["ev_cap"] else None,
                 "session_kwh": chargers.session(st, r["ev_session"], r["ev_plug"],

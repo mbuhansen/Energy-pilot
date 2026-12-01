@@ -274,12 +274,17 @@ def target_levels(hours: list[Hour], targets: tuple, at: tuple = (), pct_per_h: 
             need = min(float(soc) - pct_per_h * (t - end).total_seconds() / 3600, cap)  # (not past the grid limit yet)
             if need > 0:
                 req[len(bounds) - 1] = max(req.get(len(bounds) - 1, 0.0), need)
+    # A daily target is a time on the home's clock: matched against each slot's own clock time (the slots carry their
+    # own UTC offset), so 07:00 stays 07:00 across a clock change - not 08:00 from the first slot's offset.
+    wall = [(b.date(), b.hour * 60 + b.minute) for b in bounds]
     for hh, mm, soc in targets:
-        base = start.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+        tm = int(hh) * 60 + int(mm)
         for k in range(-1, 4):
-            t = base + timedelta(days=k)
-            if start < t <= end:
-                i = next(x for x in range(1, len(bounds)) if bounds[x] >= t)
+            want = (start.date() + timedelta(days=k), tm)
+            if not (wall[0] < want <= wall[-1]):
+                continue
+            i = next((x for x in range(1, len(bounds)) if wall[x] >= want), None)
+            if i is not None:
                 req[i] = max(req.get(i, 0.0), float(soc))
     return req
 
@@ -637,9 +642,18 @@ def plan_car(hours: list[Hour], need_kwh: float, charger_kw: float, ready: datet
     pins = pins or {}
     pin = lambda h: pins.get(h.start.strftime("%Y-%m-%dT%H"))
     live = [h for h in hours if h.start > now - timedelta(hours=h.length)]
-    chosen = [h.start for h in live if pin(h) == "charge"]
-    got = sum(charger_kw * h.length for h in live if pin(h) == "charge")
     until = ready or now + timedelta(hours=24)
+
+    def fits(h: Hour, by: datetime | None = None) -> float:
+        """What the charger can really put in during the slot: only the part after now and before the ready time (the
+        slot begun at 06:00 gives 10 minutes at 06:50, not a whole hour - the car was left short)."""
+        a = max(h.start, now)
+        b = min(h.start + timedelta(hours=h.length), by or until)
+        return charger_kw * max(0.0, (b - a).total_seconds() / 3600)
+
+    chosen = [h.start for h in live if pin(h) == "charge"]
+    # (the user's own hours count whole, even after the ready time - their choice)
+    got = sum(fits(h, h.start + timedelta(hours=h.length)) for h in live if pin(h) == "charge")
     usable = [h for h in live if h.start < until and h.start not in (skip or set()) and not pin(h)
               and (not solar_only or h.sun - h.house >= charger_kw * h.length * 0.5)]
     # What a kWh in the slot really costs: the share the sun's surplus covers at what it would have sold for, the rest
@@ -650,10 +664,12 @@ def plan_car(hours: list[Hour], need_kwh: float, charger_kw: float, ready: datet
 
     ranked = sorted(usable, key=cost)
     for h in ranked:
-        if got >= need_kwh:
+        if got >= need_kwh - 1e-6:
             break
+        if fits(h) <= 0:
+            continue
         chosen.append(h.start)
-        got += charger_kw * h.length
+        got += fits(h)
     return sorted(chosen)
 
 
@@ -821,7 +837,10 @@ class Engine:
             return
         self._whatif_day = today
         try:
-            self.whatif = await asyncio.to_thread(whatif.compute, hourly.days(today), self.settings(), self.tz)
+            if (self.ov.flow() or {}).get("has", {}).get("battery"):
+                self.whatif = await asyncio.to_thread(whatif.compute, hourly.days(today), self.settings(), self.tz)
+            else:  # no battery yet: would one pay? (on its own use and prices)
+                self.whatif = {"buy": await asyncio.to_thread(whatif.compute_buy, hourly.days(today), self.settings(), self.tz)}
         except Exception:  # noqa: BLE001 - a comparison never stops the plan
             _LOGGER.debug("What-if failed", exc_info=True)
 
@@ -1541,6 +1560,15 @@ class Engine:
         if raw_w is None or soc is None:
             return
         votes = self.learning.state.setdefault("battery_sign", {"same": 0, "opposite": 0})
+        ov = getattr(self, "ov", None)
+        e = ov.role("battery_power") if ov is not None else None
+        if "entity" not in votes:
+            votes["entity"] = e  # (kept before the sensor was written down: taken as this one)
+        elif votes["entity"] != e:
+            # another battery power sensor: its sign is found afresh - the old one's votes would hold it for weeks
+            votes.clear()
+            votes.update(same=0, opposite=0, entity=e)
+            self._sign_prev = None
         if abs(raw_w) < 200:
             self._sign_prev = None  # idle: start over
             return
@@ -1554,6 +1582,9 @@ class Engine:
 
     def sign_found(self) -> int | None:
         v = self.learning.state.get("battery_sign") or {}
+        ov = getattr(self, "ov", None)
+        if ov is not None and v.get("entity") and v["entity"] != ov.role("battery_power"):
+            return None  # the votes were for another sensor
         same, opp = v.get("same", 0), v.get("opposite", 0)
         if opp >= 3 and opp > 3 * same:
             return -1
@@ -1594,13 +1625,34 @@ class Engine:
         for c in companions(self.ha.states, e):  # Octopus: today's and tomorrow's export rates
             out.update(parse((self.ha.states.get(c) or {}).get("attributes") or {}, self.tz,
                              now.replace(hour=0, minute=0, second=0, microsecond=0)))
+        cur = None
         try:
             cur = float(s.get("state"))
             out.setdefault(now.replace(minute=now.minute // 15 * 15, second=0, microsecond=0), cur)
         except (TypeError, ValueError):
             pass
-        if out and sorted(out.values())[len(out) // 2] < 0:
-            out = {k: -v for k, v in out.items()}  # written as negative when it's paid to you (Amber): earnings are positive here
+        # A sensor with only the price now (no coming hours): its own value at each hour is remembered, and the coming
+        # hours take what it was at the same hour (the last day it was seen) - not the price now all day (#85: a
+        # price that swings from 0.20 to 0.40 read as 0.29 all day). The self-check says so (sell_now_only).
+        self.sell_now_only = len(out) <= 1 and cur is not None
+        if cur is not None and getattr(self, "learning", None) is not None:
+            mem = self.learning.state.setdefault("sell_hour", {})
+            if mem.get("entity") != e:
+                mem.clear()
+                mem["entity"] = e
+            mem[f"{now.hour:02d}"] = round(cur, 5)
+            known = {k: v for k, v in mem.items() if k != "entity"}
+            if self.sell_now_only and len(known) >= 12:
+                start = now.replace(minute=now.minute // 15 * 15, second=0, microsecond=0)
+                for i in range(1, 4 * 36):
+                    t = start + timedelta(minutes=15 * i)
+                    if (v := known.get(f"{t.hour:02d}")) is not None:
+                        out.setdefault(t, float(v))
+        # Written as negative when it's paid to you (Amber): earnings are positive here. Only when nearly every rate is
+        # negative - a sensor that already counts earnings as positive keeps its real negative hours (a feed-in
+        # penalty at night), which turned into a reward for selling when half the day's rates were below zero.
+        if len(out) >= 8 and sum(v <= 0 for v in out.values()) >= 0.9 * len(out) and min(out.values()) < -0.001:
+            out = {k: -v for k, v in out.items()}
         fee = self.sell_fee()
         return {k: round(v - fee, 5) for k, v in out.items()} if fee else out
 
@@ -1785,6 +1837,7 @@ class Engine:
         rows = [h for h in plan["hours"] if "price" in h and datetime.fromisoformat(h["t"]) >= start]
         if not rows:
             self.result = None  # no prices: the last plan isn't kept - the battery isn't left in its old orders
+            self.now_slot = {}  # nor its prices in the hours' history
             return None
         times = [datetime.fromisoformat(h["t"]) for h in rows]
         from .blend import Mixer
@@ -1854,6 +1907,9 @@ class Engine:
         # Octopus Power Down sessions (UK): the reward per kWh saved on top of the slots they cover (powerdown.py).
         from . import powerdown as _pd
 
+        # The real prices of the slot now, before a session's reward or free power is added for the plan: what is
+        # kept in the hours' history ("what if", the deal comparison) is what power cost, not the plan's bonus
+        base_now = (hours[0].price, hours[0].sell) if hours else (None, None)
         if _pd.apply(hours, now, self.ha.states):
             self.notes.append("power_down")
         if _pd.apply_free(hours, now, self.ha.states):
@@ -1864,17 +1920,21 @@ class Engine:
         if (ev := _axle.apply(hours, now, self.ha.states)):
             self.notes.append("axle_import" if ev["kind"] == "import" else "axle")
         slot_min = round(hours[0].length * 60) if hours else 60
-        self.now_slot = {"price": hours[0].price, "sell": hours[0].sell, "sun_f": hours[0].sun, "house_f": hours[0].house} if hours else {}
+        self.now_slot = {"price": hours[0].price, "sell": hours[0].sell, "sun_f": hours[0].sun, "house_f": hours[0].house,
+                         "base_price": base_now[0], "base_sell": base_now[1]} if hours else {}
         f = self.ov.flow()
         result: dict[str, Any] = {"at": now.isoformat(), "house": [{"t": t.isoformat(), "kwh": k} for t, k in zip(times, house)],
                                   "extra": [{"t": t.isoformat(), "kwh": extra[t]} for t in times if t in extra],
                                   "style": st.get("style") or "cheapest"}
         car_plan = self._car(hours, now, f, skip=set()) if (st.get("style") == "car_first") else None
+        car_hours = hours
         if car_plan:
+            from dataclasses import replace as _rep
+
             charger = car_kw(self)
-            for h in hours:
-                if h.start in car_plan["set"]:
-                    h.house += charger * h.length  # the car gets the sun first: what's left goes to the battery
+            # the car gets the sun first: what's left goes to the battery - in the battery's own copy of the hours, so
+            # the other chargers and the appliances (which add the car themselves) don't count it twice
+            car_hours = [_rep(h, house=h.house + charger * h.length) if h.start in car_plan["set"] else h for h in hours]
         if offgrid:
             result["generator"] = self._generator(now, f, [(t, house[i] + extra.get(t, 0.0), sun[i]) for i, t in enumerate(times)])
         if f["soc"] is not None and not offgrid:
@@ -1884,7 +1944,7 @@ class Engine:
             # The car's charging counts in the battery plan (planned, or charging by itself now): the plan weighs
             # whether the battery helps the car - only what the house won't need before the sun or cheap power fills
             # it again, and only when it beats the wear - or the car takes the grid. ("Car first" has it in already.)
-            bh = hours
+            bh = car_hours
             if not car_plan:
                 pre = self._car(hours, now, f, set()) if f.get("plug") else None
                 need = pre["need"] if pre else self.habits.need(float(st.get("ev_need_kwh") or 20))
@@ -1925,7 +1985,12 @@ class Engine:
                           for s, (lv, g) in zip(p.steps, carried_out(p, bh, f["soc"], b))],
                 "slot_min": slot_min,
                 "now": ACTION_KIND[p.steps[0].action] if p.steps else "hold", "target": p.steps[run].soc_end if p.steps else None,
-                "cost": p.cost, "cost_without": p.cost_without, "saving": p.saving, "capacity": b.capacity_kwh,
+                "cost": p.cost, "cost_without": p.cost_without, "capacity": b.capacity_kwh,
+                # What the battery holds more (or less) at the end counts at what it is worth then: a full battery
+                # emptied over flat prices isn't a saving, power bought cheap for tomorrow isn't a loss (as the day's
+                # review already counts it, learning.py)
+                "saving": round(p.saving + ((p.steps[-1].soc_end if p.steps else f["soc"]) - f["soc"]) / 100 * b.capacity_kwh
+                                * (end_value or 0.0), 2),
             }
             # The planned battery level at the end of this hour - set beside what really happened the next morning.
             end_h = times[0] + timedelta(hours=1)
@@ -1966,9 +2031,14 @@ class Engine:
             return []
         steps = {datetime.fromisoformat(x["t"]): x for x in ((result.get("battery") or {}).get("steps") or [])}
         load: dict[datetime, float] = {}
+        first: dict[datetime, float] = {}  # the first car: already in the battery plan's grid (car_load, car first)
+        ctl = getattr(self.ov, "controller", None)
+        in_plan = st.get("style") == "car_first" or bool(ctl and ctl.mode("car") == "control")
         if car_plan:
             for t in car_plan.get("set") or []:
                 load[t] = load.get(t, 0.0) + car_kw(self)
+                if in_plan:
+                    first[t] = first.get(t, 0.0) + car_kw(self)
         from . import chargers
 
         for c, p in zip(chargers.extras(st), result.get("cars") or []):
@@ -1978,8 +2048,11 @@ class Engine:
         left = {}
         for h in hours:
             s = steps.get(h.start)
-            spare = -float(s["grid"]) if s and s.get("grid") is not None else h.sun - h.house  # what the plan would sell
-            left[h.start] = max(0.0, spare - load.get(h.start, 0.0) * h.length)
+            if s and s.get("grid") is not None:
+                spare = -float(s["grid"]) - (load.get(h.start, 0.0) - first.get(h.start, 0.0)) * h.length  # what the plan would sell
+            else:
+                spare = h.sun - h.house - load.get(h.start, 0.0) * h.length
+            left[h.start] = max(0.0, spare)
         limit = float(st["import_limit_kw"]) if st.get("import_limit_kw") else None
         self.things.aw = self.things.from_appliance_watch(self.ha.states)  # a machine Appliance Watch knows: its real programme
         return self.things.plan(st, hours, now, left, load, limit)
@@ -2020,7 +2093,10 @@ class Engine:
 
             over = {h.start for h in hours if h.house / h.length + kw > pt["limit_kw"] and counts(st, h.start)}
             chosen = plan_car(hours, max(0.0, need), kw, ready, now, solar_only=st.get("ev_mode") == "solar", skip=skip | over, pins=pins)
-            if sum(h.length for h in hours if h.start in set(chosen)) * kw < max(0.0, need) - 0.5:
+            until = ready or now + timedelta(hours=24)
+            fits = sum(kw * max(0.0, (min(h.start + timedelta(hours=h.length), until) - max(h.start, now)).total_seconds() / 3600)
+                       for h in hours if h.start in set(chosen))  # what really fits (a slot half gone gives half)
+            if fits < max(0.0, need) - 0.5:
                 chosen = None
         if chosen is None:
             chosen = plan_car(hours, max(0.0, need), kw, ready, now, solar_only=st.get("ev_mode") == "solar", skip=skip, pins=pins)

@@ -2,6 +2,95 @@
 
 Newest first. Each version lists what changed since the one before.
 
+## 0.140.3 – 2026-12-01
+
+- A feed-in price as high as the buy price is flagged under "Things to check" – it's nearly always the buy price chosen by mistake – with one tap to remove it.
+- A feed-in price sensor that only shows the price right now no longer counts as the same price all day: once Energy Pilot has seen it for 12 hours, the coming hours use its own value from the same hour the day before.
+
+## 0.140.2 – 2026-12-01
+
+- Arrange cards by dragging: hold a card and drag it where you want it, or grab the ⠿ handle. The arrows still work.
+- When you arranged the cards yourself, the front page shows exactly your first five in your order, and a line shows which ones go under "Show more".
+
+## 0.140.1 – 2026-12-01
+
+- Chargers that stop at the lowest current: when charging stops at 6 A in the self-test, Energy Pilot remembers 1 A more and never goes below it again, in the test and in daily control (some cars stop at 6 A, and the charger then won't start until it's plugged in again).
+
+## 0.140.0 – 2026-12-01
+
+- Extra load: a heat pump (or anything else) with its own forecast can be added under Settings → Grid and home. Its forecast is put on top of the house in the battery plan, and its own power meter is taken out of the house before the house is learned, so it isn't counted twice. Reads Predbat's load forecast format and hourly kWh. Thanks to mbuhansen.
+
+## 0.139.0 – 2026-12-01
+
+- Safe if Energy Pilot stops: with the companion integration, Home Assistant puts the battery back to normal by itself after 10 minutes without an answer – now for most inverters (those whose normal is a few plain settings), not only Powerwall and Enphase.
+- Messages only when something needs you: the car won't be ready, the battery wasn't handed back, no prices for two hours, or the battery did the opposite of what it was told. Pick your phones under Settings → Messages (none until you pick).
+- Octopus Intelligent Flux runs the battery itself: Energy Pilot finds it and only plans and shows, so the two never fight.
+- "Tested" counts only tests made with the profile as it is now, and a brand is marked tested by itself once it has passed in three homes.
+- No battery yet? "Would a battery pay?" shows what a 5 and a 10 kWh battery would have saved, worked out on your own home's last days.
+
+## 0.138.3 – 2026-12-01
+
+- OCPP chargers: a switch already on is no longer turned on again, which the charger took as a new start and refused (the self-test's "low" step failed).
+- A charger's session time in minutes is no longer read as the energy charged this session.
+
+## 0.138.2 – 2026-12-01
+
+- The front page picks what matters now: the energy flow and what the battery does always, the car when it's plugged in or charging, an appliance waiting or running, the battery when it runs short – filled up to five cards in your own order. The rest is under "Show more".
+
+## 0.138.1 – 2026-12-01
+
+- "Show more" also when you arranged the cards yourself: your first four cards in your own order, the rest one tap away.
+
+## 0.138.0 – 2026-12-01
+
+- A calmer front page: the energy flow, what the battery does now, the savings and the car. The rest is one tap away under "Show more", and the page remembers your choice. Cards you arranged yourself stay as you set them.
+- "Today" moved to the Plan tab as a thin strip under the plan: what the battery did hour by hour, with a dot where it didn't follow. Tap a bar for the details.
+
+## 0.137.1 – 2026-12-01
+
+- Letting go never sells or stops charging: a grid setpoint below zero or a charge limit of 0 left from an earlier order is no longer taken for your own setting and put back (Victron).
+- Picking which inverter to steer no longer jumps back to "All" while Energy Pilot controls.
+- The self-test's normal step after selling sets Victron's grid setpoint back to 0, so it no longer fails with "no reaction".
+
+## 0.137.0 – 2026-12-01
+
+- "Next" under what the battery does now: the plan's next change, for example "Next: charge from the grid 02:00–04:00".
+- A small "Today" card: what Energy Pilot did with the battery today, with the level before and after, the price, and a ✓ when the battery really followed (⚠ when it didn't). In shadow it shows what it would have done. Shown only when something happened, and it can be hidden like the other cards.
+
+## 0.136.0 – 2026-12-01
+
+- The page never hangs: when Energy Pilot is restarting or updating, it says it can't reach it, keeps trying and comes back by itself.
+- Old numbers are marked with "Last updated" when Energy Pilot hasn't answered for a while.
+- Every save says "Saved ✓" or "Couldn't save – try again", the car's buttons too.
+- What the battery does now updates as soon as it changes, not up to 5 minutes later.
+- Changing the inverter tells you when the old one is still being let go.
+
+## 0.135.0 – 2026-12-01
+
+- Prices: a feed-in price typed with a comma in your own tariff plan no longer stops the plan, a real negative feed-in rate is no longer turned into a reward, and Octopus and Axle bonuses are no longer saved as normal prices in the history.
+- Savings: the live saving counts what the battery holds at the end, Octopus free power counts as free, Axle export pays its reward, and the car is no longer counted twice for the fuse and the appliances.
+- Clock changes: the two 02:00 hours in autumn stay apart, the savings keep counting across the change, and daily battery targets stay on the home's clock.
+- Car: a slot already half gone only counts for what still fits before the ready time. A ready time can be set even when the charger's own plan time is chosen.
+- Auto-fixes: a car's battery is never taken for the house battery, your own sensor is used again when it's back, and a found scale belongs to its sensor. The meter's sign is remembered over a restart.
+- More robust: settings are checked before they're saved, the companion's battery health and problem sensors work again, a charger session in Wh is read right, and errors in the shared setup line no longer name your devices.
+
+## 0.134.0 – 2026-12-01
+
+- Safer control when something fails: a failing price source or forecast no longer skips the battery's own round, and an order the plan hasn't confirmed for 15 minutes isn't kept alive.
+- Shadow always lets go: also right after a restart before the first plan, and during an Axle event (then the battery is handed back when the event ends). Stopping the add-on waits for a write in progress, so normal is the last word.
+- Axle events: Energy Pilot's own order is put back to normal when an event starts, and only real export counts as Axle at work.
+- Fixes: a small kW power change on Fox ESS was skipped, the car's charging was left out of the import limit, extra batteries now get the same safety rules, the self-test puts charge time windows back, the owner's settings are put back when a control returns, and a water heater isn't left off or boosted when Energy Pilot lets go.
+
+## 0.133.0 – 2026-12-01
+
+- Energy Pilot in Italian: the whole app, the plan's notes and the answers to your questions. It's picked by itself when your phone or browser is set to Italian. Corrections are welcome.
+
+## 0.132.1 – 2026-12-01
+
+- Clearer front page: the cheapest hours show the day and the price per kWh, prices in the battery's reason show /kWh, and the battery's "usable" now says "above the reserve".
+- The self-check's "Use hit" is now "Use forecast, off by".
+- The electricity deals card in French, Swedish and Norwegian. Durations over an hour use each language's own unit, and a few translations that said the wrong thing are fixed.
+
 ## 0.132.0 – 2026-12-01
 
 - Axle Energy grid events (UK): found by itself through Home Assistant's Axle Energy integration. The battery is filled before an export event, and Energy Pilot leaves the battery to Axle while the event runs, then takes over again at once when it ends. If Axle doesn't run the battery within 10 minutes, Energy Pilot runs the event itself. Import events are planned as free power.

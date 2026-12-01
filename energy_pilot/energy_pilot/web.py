@@ -11,6 +11,7 @@ import secrets
 import time
 
 from datetime import datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 from pathlib import Path
 
@@ -122,13 +123,42 @@ def guard(password: str | None, addon: bool | None = None) -> object:
     return middleware
 
 
+# Kept by Energy Pilot itself - never written from outside (a page, a script): they steer the hand-back and the sharing
+INTERNAL = {"install_id", "hand_back_due", "restore_values", "community", "latest", "trial", "owner_settings", "owner_pending",
+            "role_scale_for", "price_scale_for", "telemetry_sent", "first_seen", "first_control", "behind"}
+# Numbers a setting can sensibly have: an unreadable one is left out (the old value stays), one outside is brought in.
+RANGES = {"battery_kwh": (0.5, 2000), "battery_min_soc": (0, 100), "import_limit_kw": (0, 1000), "fuse_a": (1, 400),
+          "battery_charge_kw": (0.1, 500), "battery_discharge_kw": (0.1, 500), "charger_kw": (0.5, 400), "ev_need_kwh": (0, 300),
+          "ev_target": (10, 100), "ev_sun_target": (10, 100), "ev_battery_kwh": (1, 300), "reserve_soc": (0, 100),
+          "emergency_soc": (0, 100), "gen_stop_soc": (0, 100), "markup": (-10000, 10000), "vat": (0, 100), "sell_price": (-10000, 10000),
+          "sell_fee": (-10000, 10000), "battery_wear": (0, 10000), "battery_price": (0, 10_000_000)}
+
+
+def clean_settings(body: dict[str, Any]) -> dict[str, Any]:
+    out = {}
+    for k, v in body.items():
+        if k in INTERNAL:
+            continue
+        if k in RANGES and v is not None and v != "":
+            try:
+                f = float(str(v).replace(",", "."))
+            except ValueError:
+                continue
+            if f != f or f in (float("inf"), float("-inf")):
+                continue
+            lo, hi = RANGES[k]
+            v = min(hi, max(lo, f))
+        out[k] = v
+    return out
+
+
 def make_app(runner: Runner, overview: Overview, password: str | None = None) -> web.Application:
     app = web.Application(client_max_size=10 * 1024 * 1024, middlewares=[guard(password)])  # "Get help" may carry a few pictures
 
     def lang(req: web.Request) -> str:
         code = str(req.query.get("lang", overview.settings.get("language") or overview.ha.config.get("language") or "en"))[:2].lower()
         code = "nb" if code in ("no", "nn") else code
-        return code if code in ("da", "en", "de", "fr", "nl", "sv", "nb") else "en"
+        return code if code in ("da", "en", "de", "fr", "nl", "sv", "nb", "it") else "en"
 
     async def get_overview(req: web.Request) -> web.Response:
         data = overview.snapshot(lang(req))
@@ -201,16 +231,26 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
             data["trial"] = trial.view(overview, (_tested(overview) or {}).get("result"), datetime.now(ZoneInfo(runner.ha.config.get("time_zone") or "UTC")))
         except Exception:  # noqa: BLE001 - only a hint
             data["trial"] = None
-            # For the companion's entities: the battery's health (what it really holds against its label, learned) and
-            # whether something needs a look (a warning in the self-check, or Home Assistant not answering)
-            try:
-                lc, nominal = eng.batt_learn.capacity(), overview.settings.get("battery_kwh")
-                data["battery_health"] = {"pct": round(100 * float(lc) / float(nominal)), "learned_kwh": round(float(lc), 1),
-                                          "nominal_kwh": round(float(nominal), 1)} if lc and nominal else None
-            except (TypeError, ValueError, ZeroDivisionError):
-                data["battery_health"] = None
-            warn = [c.get("key") for c in data["engine"]["selfcheck"] if c.get("level") in ("warn", "error")]
-            data["problem"] = {"on": bool(warn) or not data.get("connected", True), "keys": warn}
+        # What it did today (from the timeline) and what comes next (the plan): the front page's two short lines
+        try:
+            from . import timeline as _tl
+
+            tz = ZoneInfo(runner.ha.config.get("time_zone") or "UTC")
+            tlo = getattr(overview, "timeline", None)
+            data["today_log"] = _tl.today(list(tlo.rows) if tlo else [], tz)
+            data["next_step"] = _tl.next_step(eng.result if eng else None)
+        except Exception:  # noqa: BLE001 - only a hint
+            data["today_log"], data["next_step"] = [], None
+        # For the companion's entities: the battery's health (what it really holds against its label, learned) and
+        # whether something needs a look (a warning in the self-check, or Home Assistant not answering)
+        try:
+            lc, nominal = eng.batt_learn.capacity(), overview.settings.get("battery_kwh")
+            data["battery_health"] = {"pct": round(100 * float(lc) / float(nominal)), "learned_kwh": round(float(lc), 1),
+                                      "nominal_kwh": round(float(nominal), 1)} if lc and nominal else None
+        except (AttributeError, TypeError, ValueError, ZeroDivisionError):
+            data["battery_health"] = None
+        warn = [c.get("key") for c in ((data.get("engine") or {}).get("selfcheck") or []) if c.get("level") in ("warn", "error")]
+        data["problem"] = {"on": bool(warn) or not data.get("connected", True), "keys": warn}
         return web.json_response(data)
 
     def _phase_ctl() -> dict[str, str | None]:
@@ -235,6 +275,7 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
         return web.json_response({"settings": overview.settings, "roles": overview.roles(), "capacity_guess": guess, "area_guess": area,
                                   "zones": ZONES.get(country, []), "tou_presets": __import__("energy_pilot.sources", fromlist=["TOU_PRESETS"]).TOU_PRESETS, "country": country, "currency": runner.ha.config.get("currency"), "bare_spot": overview.bare_spot(), "phase_meters": overview.phase_meters(), "night_update_ok": __import__("energy_pilot.nightupdate", fromlist=["possible"]).possible(),
                                   "sources": {r: overview.source(r) for r in overview.roles()},
+                                  "phones": __import__("energy_pilot.alerts", fromlist=["phones"]).phones(getattr(overview.controller, "services", None)),
                                   "candidates": overview.candidates(),
                                   "phase_ctl": _phase_ctl(),
                                   "ev_detected": overview.engine.ev_detected if overview.engine else None,
@@ -328,18 +369,24 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
 
             body["cars"] = [{**c, "id": c.get("id") or new_id()} for c in body["cars"] if isinstance(c, dict)]
         c = overview.controller
-        if c and "battery_control_device" in body and (overview.settings.get("hand_back_due") or {}).get("battery"):
-            # an earlier hand-back isn't confirmed yet: its retry must never meet the new inverter's map
+
+        def by_register() -> bool:
+            # A retry written by register depends on the inverter's map: only that one must never meet the new map.
+            # A retry of entity values (Victron's, everyone's on entities) stands on its own - the choice is kept (#86:
+            # the choice jumped back to "All" while the old hand-back waited)
+            due = (overview.settings.get("hand_back_due") or {}).get("battery") or {}
+            return any(x.get("domain") == "solarman" for x in due.get("calls") or [])
+        if c and "battery_control_device" in body and by_register():
             return web.json_response({"error": "hand_back_pending"}, status=409)
         if c and "battery_control_device" in body and body["battery_control_device"] != overview.settings.get("battery_control_device") \
                 and c.mode("battery") == "control":
             # Another inverter chosen while controlling: the one controlled now is let go first (normal, the owner's
             # settings back), then shadow - control is turned on again for the new one by the owner
             await c.hand_back("battery")
-            if (overview.settings.get("hand_back_due") or {}).get("battery"):
-                # not let go yet: the choice waits, so the retry never writes the old inverter with the new one's map
+            if by_register():
                 return web.json_response({"error": "hand_back_pending"}, status=409)
             c.set_mode("battery", "shadow")
+        body = clean_settings(body)
         ua = req.headers.get("User-Agent") or ""
         overview.save(body, "home_assistant" if "HomeAssistant" in ua or "aiohttp" in ua.lower() else "app")
         if overview.controller and ("ev_switch" in body or "chargers" in body or "things" in body or "things_dismissed" in body
@@ -407,16 +454,24 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
                     except Exception:  # noqa: BLE001 - the next round does it then
                         logging.getLogger("energy_pilot.control").warning("Charge now: could not tell the charger at once", exc_info=True)
                 asyncio.create_task(_now())
+        # A helper chosen for it is set; anything else (evcc's plan time, a sensor) can't be - then it is kept here
         if "ready" in body:
-            if ents.get("ev_ready"):
-                await runner.ha.call_service("input_datetime", "set_datetime", {"entity_id": ents["ev_ready"], "time": body["ready"]})
+            ready = str(body["ready"] or "")[:5] or None
+            if str(ents.get("ev_ready") or "").startswith("input_datetime.") and ready:
+                await runner.ha.call_service("input_datetime", "set_datetime", {"entity_id": ents["ev_ready"], "time": ready})
+            elif ents.get("ev_ready"):
+                overview.save({"ev_ready_own": ready})  # a sensor that can't be set (evcc): the time chosen here wins
             else:
-                overview.save({"ev_ready": body["ready"]})
+                overview.save({"ev_ready": ready})
         if "cap" in body:
-            if ents.get("ev_cap"):
-                await runner.ha.call_service("input_number", "set_value", {"entity_id": ents["ev_cap"], "value": float(body["cap"])})
-            else:
-                overview.save({"ev_need_kwh": float(body["cap"])})
+            try:
+                cap = max(0.0, min(200.0, float(str(body["cap"]).replace(",", "."))))
+            except (TypeError, ValueError):
+                cap = None
+            if cap is not None and str(ents.get("ev_cap") or "").startswith("input_number."):
+                await runner.ha.call_service("input_number", "set_value", {"entity_id": ents["ev_cap"], "value": cap})
+            elif cap is not None:
+                overview.save({"ev_need_kwh": cap})
         if "target" in body:
             overview.save({"ev_target": max(20, min(100, int(body["target"])))})
         if "trip" in body:
