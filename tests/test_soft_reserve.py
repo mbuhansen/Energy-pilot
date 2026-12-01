@@ -1,12 +1,14 @@
 """Soft reserve (Predbat's best_soc_keep): the plan keeps the battery above a soft floor, but may still use it."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from energy_pilot.engine import Battery, Engine, Hour, plan_battery
 
 T0 = datetime(2026, 11, 27, 12, tzinfo=ZoneInfo("Europe/Copenhagen"))
+# The control follows only a step whose slot is running now: the hour now.
+NOW_SLOT = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0).isoformat()
 
 
 def _day():
@@ -47,7 +49,7 @@ def _ctl(first, now, soc, soft=10.0):
 
     c = C.Controller.__new__(C.Controller)
     bat = Battery(capacity_kwh=45, max_charge_kw=11.85, max_discharge_kw=11.85, min_soc=5, soft_soc=soft)
-    step = {"t": "2026-11-27T20:00:00+00:00", "action": first, "soc": 10, "grid": 1.2}
+    step = {"t": NOW_SLOT, "action": first, "soc": 10, "grid": 1.2}
     c.engine = SimpleNamespace(result={"battery": {"steps": [step], "slot_min": 60, "target": 10}}, settings=lambda: bat)
     c.ov = SimpleNamespace(flow=lambda: {"soc": soc, "house": 1500, "pv": 0}, settings={"inverter_profile": "victron"}, sell_sun=lambda: False, ev=lambda: None)
     c.ha = SimpleNamespace(config={"time_zone": "UTC"})
@@ -66,7 +68,7 @@ def test_an_hour_planned_to_cover_the_house_runs_on_into_the_reserve():
 
 def test_the_plan_shows_the_hour_covered_from_the_reserve():
     _ctl("discharge", "hold", soc=10)
-    assert _ctl.last.reserve_slot == "2026-11-27T20:00:00+00:00"
+    assert _ctl.last.reserve_slot == NOW_SLOT
     _ctl("hold", "hold", soc=10)
     assert _ctl.last.reserve_slot is None
 
