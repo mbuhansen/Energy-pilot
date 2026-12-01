@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 import math
 import re
@@ -24,7 +24,7 @@ import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import adapters
+from . import adapters, registers
 
 # Platforms that hold anything (helpers, sums, MQTT): their entities never belong to one inverter or charger.
 GENERIC_PLATFORMS = ("mqtt", "template", "group", "min_max", "integration", "utility_meter", "statistics", "filter",
@@ -36,9 +36,24 @@ RATE_BAND = 5  # % of the charge power: a smaller change while charging isn't wr
 TARGET_BAND = 3  # % on the stop level, likewise - as long as the battery isn't close to the old one
 
 
-def steady(prev: dict | None, want: dict) -> dict:
+HOLD_BAND = 3  # % - holding, the level written as the floor follows the battery only in steps this big
+
+
+def steady(prev: dict | None, want: dict, eeprom_floor: bool = False) -> dict:
     """While the battery charges from the grid, small changes in the power and the stop level are left out: the old
-    values are kept, so nothing new is written. A change of intent, or a bigger step, goes through as always."""
+    values are kept, so nothing new is written. A change of intent, or a bigger step, goes through as always.
+
+    Holding too, for a profile whose hold writes the level now as a floor kept in EEPROM (SolaX G4's Self Use floor):
+    not rewritten at every percent the sun adds - EEPROM wears with every write (#56)."""
+    if eeprom_floor and prev and prev.get("intent") == "hold" and want.get("intent") == "hold":
+        old, new = prev.get("ctx") or {}, dict(want.get("ctx") or {})
+        try:
+            if abs(float(new["soc"]) - float(old["soc"])) < HOLD_BAND:
+                new["soc"] = old["soc"]
+                return {**want, "ctx": new}
+        except (KeyError, TypeError, ValueError):
+            pass
+        return want
     if not prev or prev.get("intent") != "charge" or want.get("intent") != "charge":
         return want
     old, new = prev.get("ctx") or {}, dict(want.get("ctx") or {})
@@ -79,13 +94,29 @@ def safe_shared_fix(intent: str, frm: str, to: str) -> bool:
         return False
     return True
 
+NOT_TAKEN = 3  # rounds in a row the inverter didn't take the commands: the user is told
+
+
+class _OneByOne(Exception):
+    """An inverter known to take its register block only one register at a time (control._send)."""
+
 class Controller:
+    # (also on the class: tests build a Controller without __init__)
+    regs: dict[str, dict[str, Any]] = {}
+    service_fields: dict[str, set[str]] = {}
+
     def __init__(self, ha: Any, overview: Any, engine: Any) -> None:
         self.ha, self.ov, self.engine = ha, overview, engine
         self.entities: dict[str, list[str]] = {"battery": [], "car": []}
         self.platforms: dict[str, str | None] = {"battery": None, "car": None}
         self.model: str | None = None
         self.services: set[str] | None = None
+        self.service_fields: dict[str, set[str]] = {}
+        # Profiles whose missing controls were found in the inverter's own registers (registers.py): key -> what
+        # resolve() needs ("controls", "raw", "device", "field"). Read again at most every half hour.
+        self.regs: dict[str, dict[str, Any]] = {}
+        self.regs_why: dict[str, str] = {}  # profile key -> why its registers weren't used (shown in the app)
+        self._regs_at: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
         self.last: dict[str, dict[str, Any]] = {}
         self.log: dict[str, deque] = {"battery": deque(maxlen=60), "car": deque(maxlen=60), "generator": deque(maxlen=60)}
         self.car_devices: dict[str, str | None] = {}  # the extra chargers' devices (car2, car3 …)
@@ -93,6 +124,10 @@ class Controller:
         self._sun_on_more: dict[str, bool] = {}
         self.more_why: dict[str, str] = {}
         self._sun_on = False  # the car is charging on the sun's surplus (for the start/stop margin)
+        from .battfull import Spill
+
+        self.spill = Spill()  # the house battery takes no more of the sun - the car may have it (battfull.py)
+        self._short_since: dict[str, float] = {}  # when each car's sun began falling short of its lowest step
         self._phase_at: dict[str, float] = {}  # when each charger last changed between 1 and 3 phases
         self.car_why = ""
         self.lone_ok: dict[str, bool] = {}  # a charger's only switch may start it (found on its own device)
@@ -145,22 +180,314 @@ class Controller:
         if self.mode(part) != "control" or self.blocked(part):
             return
         if part.startswith("car"):
-            if calls := self._charger_hand_back(part):
-                await self._send(self._clamp(calls))
+            self._leaving_parts().add(part)
+            calls = self._clamp(self._with_owner(part, self._charger_hand_back(part))) + (self.__dict__.pop("_owner_calls", None) or [])
+            if not calls or await self._send(calls, force=True) == "ok":
+                self._owner_done(part)  # put back (or nothing to put back): the next takeover writes down a fresh one
             return
         if not self.is_battery(part):
             return
-        want = self.intents().get(part)
-        if want:
-            await self._send(self.calls(part, {**want, "intent": "normal"}) + self._restore(part, "normal"))
+        # Marked as leaving before anything is sent: a round already writing (or about to) gives way, and the
+        # hand-back waits for it to finish - so the last word on the inverter is "normal", never the old order.
+        self._leaving_parts().add(part)
+        async with self._lock():
+            want = self.intents().get(part)
+            if want:
+                calls = self._with_owner(part, self.calls(part, {**want, "intent": "normal"}) + self._restore(part, "normal"))
+                await self._hand_back_send(part, calls, self.__dict__.pop("_owner_calls", None))
+
+    # ---------- the owner's own settings: written down at takeover, put back when Energy Pilot lets go ----------
+
+    def _owned_controls(self, part: str) -> list[tuple[str, str]]:
+        """(entity, kind) of every setting Energy Pilot may change on this part: its profile's selects, numbers,
+        times and switches. Never a button, an action or a charger's start/stop switch."""
+        out: dict[str, str] = {}
+        if self.is_battery(part):
+            # In the order the profile sets a whole programme (its charge steps first): Growatt wants its mode before
+            # the time slot, a Sofar ME its mode after the windows - the owner's settings go back the same way.
+            steps = self.profile_steps(part) or {}
+            pool = self._pool(part)
+            for intent in ("charge", "export", "hold", "normal", "hold_sun"):
+                for pat, kind, _v in steps.get(intent) or []:
+                    if kind in ("select", "number", "time", "on", "off", "grid") and (e := adapters._find(pat, pool)):
+                        out.setdefault(e, kind)
+        elif part.startswith("car"):
+            # A charger's current only: a mode ("now" in evcc) or a switch would start the car
+            ents = self.entities.get(part) or []
+            prof = adapters.CHARGER_SERVICES.get(self.platforms.get(part) or "") or {}
+            pats = [st[0] for steps in prof.values() if isinstance(steps, list) for st in steps if st[1] == "number"]
+            pats += [adapters.CHARGER_CURRENT] if not prof else []
+            for pat in pats:
+                if (e := next((x for x in ents if adapters.hit(pat, x)), None)) and e.split(".")[0] == "number":
+                    out.setdefault(e, "number")
+        return list(out.items())
+
+    async def _owner_snapshot(self, part: str) -> None:
+        """The owner's settings as they are now - before Energy Pilot's first command (and never again until it lets
+        go, so a restart never takes Energy Pilot's own values for the owner's). Only what can be read."""
+        pending = [p for p in (self.ov.settings.get("owner_pending") or []) if p != part]
+        snaps = dict(self.ov.settings.get("owner_settings") or {})
+        if part not in snaps:
+            values = {}
+            for e, _kind in self._owned_controls(part):
+                st = (self.ha.states.get(e) or {}).get("state")
+                if st not in (None, "", "unknown", "unavailable"):
+                    values[e] = st
+            regs = self.regs_for(part) if self.is_battery(part) else None
+            raw: dict[str, int] = {}
+            if regs:
+                # Only what is written by register (a control the integration has as an entity is above), read now
+                pool = self._pool(part)
+                addrs = sorted({c["addr"] for pat, c in regs["controls"].items() if not adapters._find(pat, pool)})
+                raw = {str(a): w for a, w in (await self._read_now(regs["device"], addrs)).items()}
+                if addrs and not raw:
+                    _LOGGER.warning("%s: the registers couldn't be read - they won't be put back", part)
+            if not values and not raw and not self._owned_controls(part):
+                return  # its controls aren't found yet: written down at a later round
+            # One order for entities and registers together - the profile's (a Sofar ME's mode after its windows)
+            order: list[str] = []
+            pool = self._pool(part) if self.is_battery(part) else []
+            for intent in ("charge", "export", "hold", "normal", "hold_sun"):
+                for pat, _k, _v in (self.profile_steps(part) or {}).get(intent) or [] if self.is_battery(part) else []:
+                    e = adapters._find(pat, pool)
+                    key = e if e in values else (f"reg:{regs['controls'][pat]['addr']}" if regs and pat in regs["controls"]
+                                                 and str(regs["controls"][pat]["addr"]) in raw else None)
+                    if key and key not in order:
+                        order.append(key)
+            order += [k for k in [*values, *(f"reg:{a}" for a in raw)] if k not in order]
+            snaps[part] = {"at": time.time(), "values": values, "regs": raw, "order": order, "device": (regs or {}).get("device")}
+            _LOGGER.info("%s: the owner's own settings written down (%d)", part, len(values) + len(raw))
+        self.ov.save({"owner_settings": snaps, "owner_pending": pending})
+
+    async def _read_now(self, dev: str, addrs: list[int]) -> dict[int, int]:
+        """Registers read at this moment (never the half-hour-old ones)."""
+        out: dict[int, int] = {}
+        rfields = self.service_fields.get(registers.SOLARMAN_READ) or set()
+        rfield = "address" if "address" in rfields or not rfields else "register"
+        domain, service = registers.SOLARMAN_READ.split(".", 1)
+        for start, count in registers.blocks(addrs):
+            try:
+                res = await self.ha.call_service(domain, service, {"device": dev, rfield: start, "count": count}, response=True)
+            except Exception:  # noqa: BLE001
+                return {}
+            for k, v in (((res or {}).get("response", res) if isinstance(res, dict) else None) or {}).items():
+                try:
+                    if int(k) in addrs:
+                        out[int(k)] = int(v)
+                except (TypeError, ValueError):
+                    continue
+        return out
+
+    def _with_owner(self, part: str, calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The way back: "normal", but where the owner had a setting of their own, theirs instead - never both for
+        the same control (they would fight over it)."""
+        snap = (self.ov.settings.get("owner_settings") or {}).get(part)
+        if not snap:
+            return calls
+        owner = self._clamp(self._owner_back(part))
+        mine = ({(c.get("data") or {}).get("entity_id") for c in owner} | set(snap.get("values") or {})) - {None}
+        addrs = {(c.get("data") or {}).get("address", (c.get("data") or {}).get("register")) for c in owner if c.get("domain") == "solarman"}
+        keep = [c for c in calls if (c.get("data") or {}).get("entity_id") not in mine
+                and not (c.get("domain") == "solarman" and (c.get("data") or {}).get("address", (c.get("data") or {}).get("register")) in addrs)]
+        self._owner_calls = owner  # sent after these, all of them and in order (see _hand_back_send)
+        return keep
+
+    def _owner_back(self, part: str) -> list[dict[str, Any]]:
+        """The calls that put the owner's settings back, in the order the profile sets a whole programme (entities
+        and registers together). When anything differs, all of it is written: SolarAssistant puts its own time slot
+        over a Growatt's when the mode changes, so a slot that looked right before can be gone after."""
+        snap = (self.ov.settings.get("owner_settings") or {}).get(part)
+        if not snap:
+            return []
+        values, raw = snap.get("values") or {}, dict(snap.get("regs") or {})
+        regs = self.regs_for(part) if self.is_battery(part) else None
+        if raw and (not snap.get("device") or not regs or regs.get("device") != snap["device"]):
+            _LOGGER.warning("%s: the inverter changed since - its registers are not put back", part)
+            raw = {}
+        fields = self.service_fields.get(registers.SOLARMAN_WRITE) or set()
+        field = "address" if "address" in fields or not fields else "register"
+        wdomain, wservice = registers.SOLARMAN_WRITE.split(".", 1)
+        order = snap.get("order") or [*values, *(f"reg:{a}" for a in raw)]
+        calls: list[dict[str, Any]] = []
+        differs = bool(raw)
+        for key in order:
+            if key.startswith("reg:"):
+                a = key[4:]
+                if a in raw:
+                    calls.append({"domain": wdomain, "service": wservice, "data": {"device": snap["device"], field: int(a), "values": [int(raw[a])]}})
+                continue
+            e, v = key, values.get(key)
+            now = (self.ha.states.get(e) or {}).get("state")
+            if v is None or now in (None, "unavailable"):
+                continue  # gone: nothing to write it to
+            dom = e.split(".")[0]
+            try:
+                same = abs(float(now) - float(v)) < 1e-6 if dom == "number" else str(now) == str(v)
+            except (TypeError, ValueError):
+                same = False
+            differs = differs or not same
+            if dom == "number":
+                try:
+                    calls.append({"domain": "number", "service": "set_value", "data": {"entity_id": e, "value": float(v)}})
+                except (TypeError, ValueError):
+                    continue
+            elif dom == "select":
+                calls.append({"domain": "select", "service": "select_option", "data": {"entity_id": e, "option": v}})
+            elif dom == "time":
+                calls.append({"domain": "time", "service": "set_value", "data": {"entity_id": e, "time": v}})
+            elif dom in ("switch", "input_boolean") and v in ("on", "off"):
+                calls.append({"domain": dom, "service": f"turn_{v}", "data": {"entity_id": e}})
+        if calls and regs and regs.get("block"):  # put back as the inverter takes it: its block in one write
+            calls = registers.merge(calls, regs["block"], {int(a): int(w) for a, w in raw.items()}, field)
+        return calls if differs else []
+
+    def _owner_done(self, part: str) -> None:
+        snaps = dict(self.ov.settings.get("owner_settings") or {})
+        if snaps.pop(part, None) is not None:
+            self.ov.save({"owner_settings": snaps})
+
+    # ---------- a hand-back that didn't take ----------
+
+    HAND_BACK_GIVE_UP_S = 24 * 3600
+
+    async def _hand_back_send(self, part: str, calls: list[dict[str, Any]], owner: list[dict[str, Any]] | None = None) -> str:
+        """Send a battery's way back to normal. When the inverter doesn't take it (Solarman drops a write, the link
+        is down) it's kept - also over a restart - and tried again every minute (finish_hand_back): a battery is never
+        left charging from the grid or selling after Energy Pilot let go."""
+        res = await self._send(calls)
+        if owner:
+            # The owner's programme: every step, in its order - not only what differs now (a Growatt's mode change
+            # puts SolarAssistant's slot over the owner's, so the slot is written again after it)
+            res2 = await self._send(owner, force=True)
+            res = res if res != "ok" else res2
+            calls = calls + owner
+        if res == "ok":
+            self._due_set(part, None)
+            self._owner_done(part)  # put back: the next takeover writes down a fresh one
+        elif calls:
+            _LOGGER.warning("%s: back to normal not confirmed (%s) - tried again every minute", part, res)
+            self._due_set(part, {"calls": calls, "since": time.time(), "tries": 1, "next": time.time() + 60})
+        return res
+
+    async def finish_hand_back(self) -> None:
+        """Every minute: a battery whose way back to normal wasn't confirmed gets it again - until it takes, Energy
+        Pilot controls it again, or a day has gone (then the owner has had the warning that long)."""
+        for part in list((self.ov.settings.get("hand_back_due") or {}).keys()):
+            if part in self._leaving_parts():
+                continue  # a hand-back or release is on its way right now: it has the word
+            async with self._lock():
+                d = (self.ov.settings.get("hand_back_due") or {}).get(part)  # read again: it may have changed meanwhile
+                now_t = time.time()
+                if (not isinstance(d, dict) or not d.get("calls") or self.mode(part) == "control"
+                        or now_t - float(d.get("since") or 0) > self.HAND_BACK_GIVE_UP_S):
+                    self._due_set(part, None)  # controlled again (its round sets it), or given up after a day
+                    continue
+                if part in getattr(self, "testing", set()) or part in self._leaving_parts() or now_t < float(d.get("next") or 0):
+                    continue
+                res = await self._send(d["calls"])
+                if res == "ok":
+                    _LOGGER.info("%s: back to normal now confirmed", part)
+                    self._due_set(part, None)
+                    self._owner_done(part)
+                else:
+                    tries = int(d.get("tries") or 0) + 1
+                    self._due_set(part, {**d, "tries": tries, "next": time.time() + (60 if tries < 10 else 600)})
+
+    def _due_set(self, part: str, entry: dict[str, Any] | None) -> None:
+        """Change one battery's entry only - the others are read fresh, so one battery never wipes another's."""
+        due = dict(self.ov.settings.get("hand_back_due") or {})
+        if entry is None:
+            if due.pop(part, None) is None:
+                return
+        else:
+            due[part] = entry
+        self.ov.save({"hand_back_due": due})
+
+    def _guard(self, part: str, want: dict[str, Any]) -> dict[str, Any]:
+        """The last check before anything is written to a battery - apart from the plan, so a mistake in the plan (or
+        anything that comes later) can't send an order outside the battery's own limits. The power is kept within what
+        the battery and the grid connection allow; an order that breaks a rule (grid charging turned off, quiet hours,
+        selling from the battery off, at its lowest or highest level, the battery's level unknown, over the main fuse
+        already) becomes "normal" - the inverter's own way - and the reason is logged."""
+        intent, ctx = want.get("intent"), dict(want.get("ctx") or {})
+        if intent == "normal":
+            return want
+        why = None
+        f = self.ov.flow() or {}
+        soc = _num(f.get("soc"))
+        eng = getattr(self, "engine", None)
+        bat = eng.settings() if eng and part == "battery" else None
+        gone = getattr(self.ov, "gone_roles", lambda: {})() if hasattr(self.ov, "gone_roles") else {}
+        if intent not in ("hold", "charge", "export"):
+            why = f"unknown order {intent!r}"
+        elif gone:
+            why = "a chosen sensor is gone: " + ", ".join(e for ids in gone.values() for e in ids)
+        elif soc is None:
+            why = "the battery's level is unknown"
+        elif bat is not None:
+            tz = ZoneInfo(self.ha.config.get("time_zone") or "UTC")
+            if intent == "charge":
+                ra = getattr(self.ov, "phase_room_a", lambda: None)()
+                from .phases import VOLT, battery_phases
+
+                now_a = max(0.0, _num(f.get("battery")) or 0.0) / (VOLT * battery_phases(bat.max_charge_kw, (getattr(self, "entities", None) or {}).get("battery")))
+                if not bat.grid_charge:
+                    why = "charging from the grid is turned off"
+                elif datetime.now(tz).hour in bat.quiet:
+                    why = "quiet hours"
+                elif soc >= bat.grid_max_soc + 1:
+                    why = "already above the grid charging limit"
+                elif ra is not None and ra + now_a < 0:
+                    why = "the busiest phase is over the main fuse even without the battery"
+            elif intent == "export":
+                if not bat.export:
+                    why = "selling from the battery is turned off"
+                elif soc <= bat.min_soc:
+                    why = "at its lowest level"
+            if why is None:
+                cap_kw = bat.max_charge_kw if intent == "charge" else bat.max_discharge_kw
+                if (pw := _num(ctx.get("power_w"))) is not None:
+                    ctx["power_w"] = round(min(max(pw, 0.0), cap_kw * 1000))
+                if (r := _num(ctx.get("rate"))) is not None:
+                    ctx["rate"] = round(min(max(r, 0.0), 100.0))
+                if (ew := _num(ctx.get("export_w"))) is not None:
+                    lim = bat.export_limit_kw * 1000 if bat.export_limit_kw else cap_kw * 1000
+                    ctx["export_w"] = int(min(max(ew, 0.0), lim))
+        if why is None:
+            return {**want, "ctx": ctx}
+        seen = self.__dict__.setdefault("guarded", {})
+        if seen.get(part, (None, None))[1] != why:
+            _LOGGER.warning("%s: %s not sent - %s; the battery runs as normal", part, intent, why)
+        seen[part] = (time.time(), why)
+        return {**want, "intent": "normal", "ctx": ctx}
+
+    def _leaving_parts(self) -> set[str]:
+        if getattr(self, "_leaving", None) is None:
+            self._leaving = set()
+        return self._leaving
+
+    def _leaves(self, part: str) -> bool:
+        """Is this part on its way out of control (a hand-back, the end of a trial)? Then nothing more is written."""
+        return part in self._leaving_parts() or self.mode(part) != "control"
 
     def _charger_hand_back(self, part: str) -> list[dict[str, Any]]:
         return adapters.charger_hand_back(self.platforms.get(part), self.entities.get(part, []))
 
     def set_mode(self, part: str, mode: str) -> None:
         modes = dict(self.ov.settings.get("control") or {})
+        if mode == "control" and self.mode(part) != "control" and part != "generator":
+            # Taking over: the owner's own settings are written down at the first round, before anything is sent
+            pending = sorted(set(self.ov.settings.get("owner_pending") or []) | {part})
+            self.ov.save({"owner_pending": pending})
+        elif mode != "control" and part in (self.ov.settings.get("owner_pending") or []):
+            self.ov.save({"owner_pending": [p for p in self.ov.settings.get("owner_pending") or [] if p != part]})
         modes[part] = mode
-        self.ov.save({"control": modes})
+        due = dict(self.ov.settings.get("hand_back_due") or {})
+        if mode == "control" and due.pop(part, None) is not None:
+            self.ov.save({"control": modes, "hand_back_due": due})  # controlled again: its round sets the battery
+        else:
+            self.ov.save({"control": modes})
+        self._leaving_parts().discard(part)  # the mode is now what it is: no longer on its way out
         self.last.pop(part, None)  # act again at once
 
     def blocked(self, part: str) -> str | None:
@@ -171,6 +498,8 @@ class Controller:
             return "no_profile"
         if self.is_battery(part) and adapters.missing(self.check(part)):
             return "missing_controls"
+        if self.is_battery(part) and getattr(self, "axle_off", False):
+            return "grid_event"  # Axle runs the battery in its grid event (axle.py): nothing is sent until it ends
         if self.is_battery(part) and self.ov.settings.get("offgrid"):
             return "offgrid"  # no grid to charge from: the inverter runs the battery, the engine runs the generator
         if part == "generator" and not self.ov.role("generator_switch"):
@@ -207,6 +536,8 @@ class Controller:
         try:
             svc = await self.ha.command({"type": "get_services"})
             self.services = {f"{d}.{n}" for d, names in svc.items() for n in names}
+            self.service_fields = {f"{d}.{n}": set((v or {}).get("fields") or {}) for d, names in svc.items()
+                                   for n, v in names.items() if isinstance(names, dict) and isinstance(v, dict)}
         except Exception:  # noqa: BLE001
             self.services = None
         for part, role in (("battery", "battery_soc"), ("car", "ev_power")):
@@ -248,6 +579,23 @@ class Controller:
                 if pick:
                     found = [e["entity_id"] for e in ctl if e.get("platform") == pick]
                     plat = pick
+            if part == "battery":
+                # Controls on more than one inverter (two Deye in parallel, a cascade of Huawei): which ones are
+                # shown, and once the owner picked one, only that one's (and the devices right above and below it).
+                by_dev: dict[str, int] = {}
+                for e in found:
+                    if (d := (by_id.get(e) or {}).get("device_id")):
+                        by_dev[d] = by_dev.get(d, 0) + 1
+                devs = getattr(self, "_devices", None) or {}
+                pick = self.ov.settings.get("battery_control_device")
+                self.control_devices = [{"id": d, "name": (devs.get(d) or {}).get("name_by_user") or (devs.get(d) or {}).get("name") or d,
+                                         "n": n, "soc": d == dev} for d, n in sorted(by_dev.items())] if len(by_dev) > 1 or pick else []
+                if pick and pick in by_dev:
+                    near = {pick, (devs.get(pick) or {}).get("via_device_id")} | {d for d, i in devs.items() if i.get("via_device_id") == pick}
+                    found = [e for e in found if (by_id.get(e) or {}).get("device_id") in near]
+                    dev = pick  # its services (Huawei, GivEnergy) are sent to this one too
+                    pd = devs.get(pick) or {}
+                    self.model = " ".join(dict.fromkeys(x for x in (pd.get("model"), pd.get("model_id"), pd.get("name")) if x)) or self.model
             # The anchor's own device first: with two inverters on one integration (a Kostal G3 and a Plenticore Plus)
             # a profile's pattern then finds this one's controls, not whichever sorts first.
             own = {e["entity_id"] for e in entities if dev and e.get("device_id") == dev}
@@ -260,6 +608,7 @@ class Controller:
                 d = (devices or {}).get(dev or "") if "devices" in dir() else None
                 self.battery_serial = (d or {}).get("serial_number") or ""  # Alpha ESS wants the serial
 
+        await self._read_registers()
         self._mend_wrong_profile()
 
         # The extra chargers: the controls on the device of their power (or plug) sensor.
@@ -279,6 +628,7 @@ class Controller:
         skip = {d for d in [getattr(self, "battery_device", None)] if d}
         self.registry = entities  # for Settings → Runs cheaply (what to pick from)
         self._chosen_switches(entities, by_id, skip)
+        self._charger_relatives(entities)  # after the chosen switch: its device's list is the one completed
         try:
             from . import things as _things
 
@@ -346,12 +696,71 @@ class Controller:
         ents = self.entities.get(part) or []
         return bool(self.auto_switch(part)) or any(re.search(adapters.CHARGER_CURRENT, e) for e in ents)
 
-    def onoff(self, part: str) -> bool:
-        """A charger that can only be switched on and off (a Shelly, a smart plug): full power or nothing."""
-        if getattr(self, "platforms", {}).get(part) in adapters.CHARGER_SERVICES:
+    def _charger_relatives(self, entities: list[dict[str, Any]]) -> None:
+        """A known charger whose control sits on a device next to it: Zaptec's current on its installation (the device
+        above the charger), OCPP's start/stop on the connector (a device under the station). Only what its own device
+        lacks, of the same integration - from a device under it only when exactly one has it. A charger that has it
+        all on its own device is left exactly as it was."""
+        devices = getattr(self, "_devices", None) or {}
+        for part in ["car", *self.car_parts()]:
+            plat = self.platforms.get(part)
+            dev = self.car_device if part == "car" else self.car_devices.get(part)
+            prof = adapters.CHARGER_SERVICES.get(plat or "")
+            if not prof or not dev or dev not in devices:
+                continue
+            own = self.entities.get(part) or []
+            pats = {st[0] for steps in prof.values() if isinstance(steps, list) for st in steps if st[1] != "service"}
+            missing = [pt for pt in pats if not any(adapters.hit(pt, e) for e in own)]
+            if not missing:
+                continue
+            parent = devices[dev].get("via_device_id")
+            grand = (devices.get(parent) or {}).get("via_device_id") if parent else None  # Zaptec 0.7: charger, circuit, installation
+            children = {d for d, info in devices.items() if info.get("via_device_id") == dev}
+            ctl = [e for e in entities if not e.get("disabled_by") and e.get("platform") == plat
+                   and e["entity_id"].split(".")[0] in ("select", "number", "switch", "button", "time")]
+            taken = {e for other, ents in self.entities.items() if other != part for e in ents}  # another car's: never
+            ctl = [e for e in ctl if e["entity_id"] not in taken]
+            add = []
+            below: dict[str, list[str]] = {}
+            for pt in missing:
+                up = [e["entity_id"] for up_dev in (parent, grand) if up_dev for e in ctl
+                      if e.get("device_id") == up_dev and adapters.hit(pt, e["entity_id"])]
+                if up:
+                    add.append(up[0])
+                    continue
+                for e in ctl:
+                    if e.get("device_id") in children and adapters.hit(pt, e["entity_id"]):
+                        below.setdefault(e["device_id"], []).append(e["entity_id"])
+            if len(below) == 1:  # all from one connector - never start on one and stop on another
+                add += next(iter(below.values()))
+            if add:
+                self.entities[part] = sorted(set(own) | set(add))
+
+    def _shared_circuit(self, part: str) -> bool:
+        """An Easee that shares its circuit with another Easee (the same site and circuit on their status sensors):
+        the circuit's limit is then left alone - written for one car, it would slow the other one down."""
+        if getattr(self, "platforms", {}).get(part) != "easee":
             return False
+        dev = getattr(self, "car_device", None) if part == "car" else getattr(self, "car_devices", {}).get(part)
+        reg = getattr(self, "_ent_reg", None) or {}
+        states = getattr(getattr(self, "ha", None), "states", None) or {}
+
+        def circuit(entity_id: str) -> tuple | None:
+            a = (states.get(entity_id) or {}).get("attributes") or {}
+            site, c = a.get("site_id", a.get("site.id")), a.get("circuit_id", a.get("circuit.id"))
+            return (site, c) if site not in (None, "") and c not in (None, "") else None  # unknown is never "the same"
+
+        status = [(e, r.get("device_id")) for e, r in reg.items() if r.get("platform") == "easee" and r.get("translation_key") == "easee_status"]
+        mine = next((circuit(e) for e, d in status if d == dev), None)
+        return mine is not None and any(d != dev and circuit(e) == mine for e, d in status)
+
+    def onoff(self, part: str) -> bool:
+        """A charger that can only be switched on and off (a Shelly, a smart plug, or an Ohme / evcc / zappi through
+        its integration's mode): full power or nothing."""
+        if getattr(self, "platforms", {}).get(part) in adapters.CHARGER_SERVICES:
+            return bool(adapters.CHARGER_SERVICES[self.platforms[part]].get("onoff"))
         ents = getattr(self, "entities", {}).get(part) or []
-        return bool(ents) and not any(re.search(adapters.CHARGER_CURRENT, e) or re.search(adapters.CHARGER_CURRENT_SELECT, e) for e in ents)
+        return bool(ents) and not any(adapters.hit(adapters.CHARGER_CURRENT, e) or adapters.hit(adapters.CHARGER_CURRENT_SELECT, e) for e in ents)
 
     def auto_switch(self, part: str) -> str | None:
         """The switch this charger is started and stopped with now - chosen, or found by itself."""
@@ -365,19 +774,196 @@ class Controller:
         i = self.bat_parts().index(part) if part in self.bat_parts() else -1
         return more[i] if 0 <= i < len(more) else {}
 
+    async def _read_registers(self) -> None:
+        """A Solarman inverter whose definition file lacks the profile's controls (a personalized or older YAML): its
+        registers read, and each profile they fit can write them itself (registers.py). Read at most every half hour."""
+        found: dict[str, dict[str, Any]] = {}
+        self.regs_why = {}  # rebuilt every round (from the cache): never an old inverter's reason
+        dev, model = getattr(self, "battery_device", None), str(self.model or "")
+        svc = self.services or set()
+        if self.platforms.get("battery") == "solarman" and dev and registers.SOLARMAN_WRITE in svc and registers.SOLARMAN_READ in svc:
+            fields = self.service_fields.get(registers.SOLARMAN_WRITE) or set()
+            field = "address" if "address" in fields or not fields else "register" if "register" in fields else "address"
+            rfields = self.service_fields.get(registers.SOLARMAN_READ) or set()
+            rfield = "address" if "address" in rfields or not rfields else "register"
+            pool = self.entities.get("battery") or []
+            whole = adapters.guess_profile(pool, {"solarman"}, self.model)
+            wp = adapters.PROFILES.get(whole or "") or {}
+            if whole and not adapters.missing(adapters.check({i: wp[i] for i in ("normal", "hold", "charge") if i in wp},
+                                                             pool, wp.get("optional") or [], svc)):
+                self.regs = {}  # a profile has all its controls as entities (a Sofar G3): its registers are never read
+                return
+            for key in registers.MAPS:
+                p = adapters.PROFILES.get(key) or {}
+                if not p.get("models") or not re.search(p["models"], model, re.I):
+                    continue  # only the profiles made for this inverter's model
+                steps = {i: p[i] for i in ("normal", "hold", "charge") if i in p}
+                if not adapters.missing(adapters.check(steps, pool, p.get("optional") or [], svc)):
+                    continue  # its integration has every control: nothing to write by register
+                cache = self.__dict__.setdefault("_regs_at", {})
+                at, got = cache.get((dev, key), (0.0, None))
+                if time.time() - at > 1800:
+                    got = await self._probe(key, dev, rfield)
+                    cache[(dev, key)] = (time.time(), got)
+                if got and got.get("controls"):
+                    found[key] = {**got, "device": dev, "field": field}
+                elif got:
+                    self.regs_why[key] = got.get("why") or "values"
+        self.regs = found
+
+    async def _probe(self, key: str, dev: str, rfield: str) -> dict[str, Any] | None:
+        """Each variant of the profile in turn: its identity read first (Deye's type register, Sofar's serial number),
+        then only its own registers - the first whose identity and every value fit."""
+        raw: dict[int, int] = {}
+        domain, service = registers.SOLARMAN_READ.split(".", 1)
+
+        async def read(addrs: list[int], svc: str = service) -> bool:
+            for start, count in registers.blocks([a for a in addrs if a not in raw]):
+                try:
+                    res = await self.ha.call_service(domain, svc, {"device": dev, rfield: start, "count": count}, response=True)
+                except Exception:  # noqa: BLE001 - asleep, offline, or not this variant's registers
+                    _LOGGER.debug("Could not read registers %s+%s", start, count, exc_info=True)
+                    return False
+                data = (res or {}).get("response", res) if isinstance(res, dict) else None
+                for k, v in (data or {}).items():
+                    try:
+                        raw[int(k)] = int(v)
+                    except (TypeError, ValueError):
+                        continue
+            return True
+
+        known = getattr(self, "battery_serial", "") or None
+        read_any = False
+        for variant in registers.MAPS[key]:
+            ident = variant.get("identify")
+            first = [ident[0]] if ident else list(range(variant["serial"][0], variant["serial"][0] + variant["serial"][1]))
+            # Sofar's serial number is an input register (function 0x04): read with the input service where there is one
+            inp = variant.get("serial_input") and not ident and registers.SOLARMAN_READ_INPUT in (self.services or set())
+            ok = await read(first, registers.SOLARMAN_READ_INPUT.split(".", 1)[1] if inp else service)
+            read_any = read_any or ok
+            if not ok or not registers.identified(variant, raw, known):
+                continue
+            if not await read(registers.addresses(variant)):
+                continue
+            read_any = True
+            if registers.pick(key, raw, known) is variant:
+                _LOGGER.info("%s's missing controls are written to its registers (%s)", key, variant["definition"])
+                return {"controls": variant["controls"], "raw": raw, "definition": variant["definition"], "block": variant.get("block")}
+        why = registers.reason(key, raw, known) if read_any else "unread"
+        _LOGGER.info("The registers don't look like %s - not written by register (%s)", key, why)
+        return {"why": why}  # (the reason is shown; nothing is written)
+
+    def missing_help(self, part: str = "battery") -> dict[str, Any] | None:
+        """What is missing, said plainly: the profile made for this inverter's model (also when another one is
+        chosen), the controls it lacks in words, and - on Solarman - the definition file that has them."""
+        key = self.profile_key(part)
+        chk = self.check(part)
+        if chk and not adapters.missing(chk):
+            return None  # the profile in use has all it needs
+        model = str(self.model or "")
+        made_for = next((k for k, p in adapters.PROFILES.items() if not p.get("manual_only") and p.get("models")
+                         and re.search(p["models"], model, re.I) and (k in registers.MAPS or k == key)), None) if model else None
+        use = made_for or key
+        p = adapters.PROFILES.get(use or "") or {}
+        if not p or use == "custom":
+            return None
+        steps = {i: p[i] for i in ("normal", "hold", "charge") if i in p}
+        miss = adapters.missing(adapters.check(steps, self._pool(part), p.get("optional") or [], self.services, self.regs.get(use or "")))
+        if not miss:
+            return None
+        out: dict[str, Any] = {"name": p.get("name") or use, "missing": sorted({registers.nice(m) for m in miss}),
+                               "other": bool(made_for and made_for != key)}
+        if self.platforms.get(part) == "solarman" and use in registers.MAPS:
+            out["definition"] = " / ".join(dict.fromkeys(v["definition"] for v in registers.MAPS[use]))
+            if why := (getattr(self, "regs_why", None) or {}).get(use):
+                out["why"] = why  # why the registers couldn't stand in for the missing controls
+        return out
+
+    async def _registers_off(self, calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Of the register writes just sent, those the inverter doesn't hold now (read back). A register that can't be
+        read back is taken as written - as before."""
+        writes = [c for c in calls if c.get("domain") == "solarman" and c.get("service") == "write_multiple_registers"
+                  and (c.get("data") or {}).get("values")]
+        if not writes or registers.SOLARMAN_READ not in (self.services or set()):
+            return []
+        off = []
+        for dev in {(c["data"]).get("device") for c in writes}:
+            mine = [c for c in writes if c["data"].get("device") == dev]
+            addr = lambda c: c["data"].get("address", c["data"].get("register"))  # noqa: E731
+            now = await self._read_now(dev, sorted({addr(c) + i for c in mine for i in range(len(c["data"]["values"]))}))
+            off += [c for c in mine if any(addr(c) + i in now and now[addr(c) + i] != int(v) for i, v in enumerate(c["data"]["values"]))]
+        if off:
+            _LOGGER.info("The inverter didn't take %d register write(s) - sent again", len(off))
+        return off
+
+    async def _fresh_bits(self, calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """A register shared with other settings (a single-phase Deye programme's charge source is its two lowest
+        bits): read just before it is written, so the other bits are kept as the inverter has them now."""
+        if not self.regs or not any(c.get("domain") == "solarman" for c in calls):
+            return calls
+        regs = self.regs_for("battery")
+        masked = {c["addr"]: c["mask"] for c in (regs or {}).get("controls", {}).values() if c.get("mask")}
+        if not masked:
+            return calls
+        out = []
+        domain, service = registers.SOLARMAN_READ.split(".", 1)
+        rfields = self.service_fields.get(registers.SOLARMAN_READ) or set()
+        rfield = "address" if "address" in rfields or not rfields else "register"
+        for c in calls:
+            d = c.get("data") or {}
+            addr = d.get(regs.get("field") or "address")
+            if c.get("domain") == "solarman" and addr in masked and d.get("values"):
+                try:
+                    res = await self.ha.call_service(domain, service, {"device": d["device"], rfield: addr, "count": 1}, response=True)
+                    now = int(((res or {}).get("response", res) or {})[str(addr)])
+                except Exception:  # noqa: BLE001 - not read: not written either (never old bits back)
+                    _LOGGER.warning("Could not read register %s before writing it - left as it is", addr)
+                    continue
+                word = (now & ~masked[addr]) | (int(d["values"][0]) & masked[addr])
+                regs["raw"][addr] = word
+                c = {**c, "data": {**d, "values": [word]}}
+            out.append(c)
+        return out
+
+    def hints(self, part: str = "battery") -> list[str]:
+        """Known pitfalls of this inverter, found in its users' own reports - said plainly in the app."""
+        key, pool = self.profile_key(part), self._pool(part)
+        st = getattr(getattr(self, "ha", None), "states", None) or {}
+        state = lambda e: (st.get(e) or {}).get("state")  # noqa: E731
+        out = []
+        if key == "growatt" and not any(re.search(r"select\..*work_mode_priority$", e) for e in pool) and \
+                any(re.search(r"select\..*output_source_priority$", e) and state(e) == "unavailable" for e in pool):
+            out.append("growatt_renamed")  # SolarAssistant renamed it (Sept. 2023): the old one is left unavailable
+        if key == "goodwe" and self.platforms.get(part) == "goodwe" and not any(re.search(r"eco_mode_(power|soc)$", e) for e in pool):
+            out.append("goodwe_core")  # Home Assistant's own GoodWe has the mode, not its Eco power and level
+        if key == "goodwe" and re.search(r"\bET\b|-ET\b|K-ET", str(getattr(self, "model", "") or "")) and \
+                any(re.search(r"ems_mode$", e) for e in pool):
+            out.append("goodwe_et_ems")  # some ET firmware ignores the Eco level (#466): its EMS mode does it right
+        if key == "solax_modbus_rc" and not any(re.search(r"button\..*remotecontrol_trigger", e) for e in pool):
+            out.append("solax_rc_enable")  # its remotecontrol_* entities are off by default
+        if key == "myenergi_libbi" and any(re.search(r"switch\..*charge_from_grid$", e) and state(e) in ("unknown", "unavailable") for e in pool):
+            out.append("libbi_unknown")  # a new libbi without a charge target yet (ha-myenergi #747)
+        if key == "marstek" and re.search(r"\bmini\b", str(getattr(self, "model", "") or ""), re.I):
+            out.append("marstek_mini")  # Venus E mini on firmware 301 refuses Passive
+        return out
+
+    def regs_for(self, part: str = "battery") -> dict[str, Any] | None:
+        return self.regs.get(self.profile_key(part) or "") if part == "battery" else None
+
     def _mend_wrong_profile(self) -> None:
         """A profile chosen by hand that finds none of its controls, while another one fits (Fox ESS Modbus with the
         cloud profile chosen): the one that fits is taken - saved, so the choice shows it and the change log says who."""
         chosen = self.ov.settings.get("inverter_profile")
         p = adapters.PROFILES.get(chosen or "")
         ents = self.entities.get("battery") or []
-        if not p or not ents:
+        if not p or not (ents or self.regs):
             return
         need = [s[0] for steps in (p["normal"], p["hold"], p["charge"]) for s in steps
                 if s[1] not in ("service", "grid") and s[0] not in (p.get("optional") or [])]
         if not need or any(adapters.hit(pat, e) for pat in need for e in ents):
             return
-        guess = adapters.guess_profile(ents, {self.platforms.get("battery") or ""}, self.model)
+        # (with the profiles whose controls are in the inverter's registers: #60, a ZCS 3000SP kept on Sofar G3)
+        guess = adapters.guess_profile(ents, {self.platforms.get("battery") or ""}, self.model, set(self.regs))
         if guess and guess != chosen:
             _LOGGER.warning("Profile %s finds none of its controls here - %s fits, and is used instead", chosen, guess)
             self.ov.save({"inverter_profile": guess}, "energy_pilot")
@@ -392,7 +978,7 @@ class Controller:
         chosen = self.ov.settings.get("inverter_profile")
         if chosen:
             return chosen
-        return adapters.guess_profile(self.entities["battery"], {self.platforms["battery"] or ""}, self.model)
+        return adapters.guess_profile(self.entities["battery"], {self.platforms["battery"] or ""}, self.model, set(self.regs))
 
     def sun_through_ac(self) -> bool:
         """A hybrid: the sun goes out through the inverter's AC side with the battery, so both share its AC power.
@@ -456,6 +1042,13 @@ class Controller:
             return True
         return sell >= bat.efficiency * min(later) - 2 * bat.wear
 
+    def _eeprom_floor(self, part: str) -> bool:
+        """The profile's hold writes a floor kept in EEPROM (rewritten only in steps, see steady)."""
+        try:
+            return bool((adapters.PROFILES.get(self.profile_key(part) or "") or {}).get("eeprom_floor"))
+        except AttributeError:  # (not set up yet)
+            return False
+
     def profile_steps(self, part: str = "battery") -> dict[str, list] | None:
         key = self.profile_key(part)
         if key == "custom" and part == "battery":
@@ -464,7 +1057,12 @@ class Controller:
             steps = {i: v for i, v in steps.items() if v or i != "export"}
             return steps if any(steps.values()) else None
         p = adapters.PROFILES.get(key or "")
-        return {i: p[i] for i in ("normal", "hold", "hold_sun", "charge", "export") if i in p} if p else None
+        if not p:
+            return None
+        steps = {i: p[i] for i in ("normal", "hold", "hold_sun", "charge", "export") if i in p}
+        if p.get("hold_without") and not adapters._find(p["hold_without"][0], self._pool(part)):
+            steps["hold"] = p["hold_without"][1]  # its integration lacks the control the better hold needs
+        return steps
 
     def max_power_kw(self, part: str = "battery") -> float | None:
         """The most the inverter lets the battery charge or discharge, in kW - a profile's "max_power" sensor (Kostal
@@ -538,13 +1136,17 @@ class Controller:
         steps = self.profile_steps(part) or {}
         key = self.profile_key(part)
         optional = (adapters.PROFILES.get(key or "") or {}).get("optional") or []
-        return adapters.check(steps, self._pool(part), optional, self.services) if steps else {}
+        return adapters.check(steps, self._pool(part), optional, self.services, self.regs_for(part)) if steps else {}
 
     def _pool(self, part: str = "battery") -> list[str]:
         """Built-in profiles look only at the inverter's own controls; a custom one may pick any entity. A profile
         with distinctive names (Victron's ess_…) also finds its controls on another device."""
         own = self.entities.get(part, []) if part != "battery" else self.entities["battery"]
         key = self.profile_key(part)
+        if part == "battery" and self.regs.get(key or "") and getattr(self, "battery_device", None):
+            # Written by register to this inverter: its other controls from this inverter too, never a second one's
+            reg = getattr(self, "_ent_reg", None) or {}
+            return [e for e in own if (reg.get(e) or {}).get("device_id") == self.battery_device]
         if part == "battery" and key == "custom":
             return own + list(self.ha.states)
         prof = adapters.PROFILES.get(key or "") or {}
@@ -587,17 +1189,47 @@ class Controller:
             seen = self._first_seen = (key, step.get("action"))
         return seen[1]
 
+    @staticmethod
+    def _live_steps(b: dict[str, Any]) -> list[dict[str, Any]]:
+        """The plan's steps whose slot hasn't ended yet - and only when the first of them has begun: after a gap in the
+        prices the next step lies ahead, and its order isn't followed before its time. A step without a readable time
+        (or without a time zone) isn't followed at all."""
+        slot = timedelta(minutes=b.get("slot_min") or 60)
+        out = []
+        for s in b.get("steps") or []:
+            try:
+                t = datetime.fromisoformat(s["t"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if t.tzinfo is None or t + slot <= datetime.now(t.tzinfo):
+                continue
+            out.append(s)
+        if out and datetime.fromisoformat(out[0]["t"]) > datetime.now(timezone.utc) + timedelta(minutes=1):
+            return []  # nothing runs now: the battery as normal until the next step begins
+        return out
+
     def intents(self) -> dict[str, dict[str, Any]]:
         res = (self.engine.result or {}) if self.engine else {}
         out: dict[str, dict[str, Any]] = {}
         f = self.ov.flow()
         b = res.get("battery")
-        if not (b and b.get("steps")) and self.engine and (getattr(self.ov, "price_info", None) or {}).get("none") \
-                and f.get("soc") is not None:
+        expired = False
+        if b and b.get("steps"):
+            # Only the steps not yet over: a plan that ran out (the planning stopped, an error) never drives the
+            # inverter on from its last order - the battery runs as normal until a new plan is there.
+            live = self._live_steps(b)
+            expired = not live
+            b = {**b, "steps": live}
+        no_plan = not (b and b.get("steps"))
+        if (expired or (no_plan and (getattr(self.ov, "price_info", None) or {}).get("none"))
+                or (no_plan and f.get("soc") is None and ((getattr(self, "last", None) or {}).get("battery") or {}).get("intent") not in (None, "normal"))) \
+                and self.engine:
             # No prices anywhere, so no plan: the battery isn't left in its last order (a grid charge would run on
             # without a price) - it runs as normal, the house first, until the prices are back and the plan takes over.
+            # The same when the plan is gone because the battery's level is unknown (its sensor gone or unavailable).
+            soc = f["soc"] if f.get("soc") is not None else self.engine.settings().min_soc
             b = {"steps": [{"t": datetime.now(ZoneInfo(self.ha.config.get("time_zone") or "UTC")).isoformat(), "action": "normal",
-                            "soc": f["soc"], "grid": 0.0}], "slot_min": 60, "target": f["soc"]}
+                            "soc": soc, "grid": 0.0}], "slot_min": 60, "target": soc}
         if b and b.get("steps"):
             step = b["steps"][0]
             bat = self.engine.settings()
@@ -644,7 +1276,7 @@ class Controller:
                 # the battery takes now, so that comes back on top of the room left.
                 from .phases import VOLT, battery_phases
 
-                ph = battery_phases(bat.max_charge_kw)
+                ph = battery_phases(bat.max_charge_kw, (getattr(self, "entities", None) or {}).get("battery"))
                 now_a = max(0.0, float(f.get("battery") or 0.0)) / (VOLT * ph)
                 fit_kw = (ra + now_a) * VOLT * ph / 1000
                 if fit_kw < charge_kw:
@@ -688,6 +1320,7 @@ class Controller:
         g = res.get("generator")
         if g and self.ov.settings.get("offgrid"):
             out["generator"] = {"intent": "run" if g.get("run") else "off", "ctx": {"why": g.get("why")}}
+        reserve = self._batt_reserve(f, (out.get("battery") or {}).get("intent"))
         if self.ov.ev() is not None:
             tz = ZoneInfo(self.ha.config.get("time_zone") or "UTC")
             car = res.get("car") or {}
@@ -716,19 +1349,62 @@ class Controller:
                 else:
                     need = 0.0  # at its limit: it stops, in the sun too (spares the battery)
             st["onoff"] = self.onoff("car")
-            if self.engine and f.get("soc") is not None:
-                bat = self.engine.settings()
-                if not bat.grid_charge and f["soc"] < bat.max_soc - 1:
-                    st["batt_sun_w"] = bat.max_charge_kw * 1000  # only the sun can fill it: it gets the sun first
+            if reserve is not None:
+                st["batt_sun_w"] = reserve  # only the sun can fill it: it gets the sun first (what it takes - battfull.py)
             st["phase_room_a"] = getattr(self.ov, "phase_room_a", lambda: None)()  # the main fuse per phase (carspeed.py)
             st["min_a"] = adapters.lowest_amps(getattr(self, "entities", {}).get("car", []), getattr(getattr(self, "ha", None), "states", {}))
             st.update(self._phase_settings("car", st))
-            d = decide(f, st, hour in planned, manual, need, self._sun_on)
+            d = decide(f, st, hour in planned, manual, need, self._sun_on and self._short_ok("car"))
             self._sun_on, self.car_why = d["sun"], d["why"]
+            self._short_seen("car", d)
             self._phase_seen("car", st, d.get("phases"))
             out["car"] = {"intent": "charge" if d["charge"] else "stop", "ctx": {"current": d["current"], **({"phases": d["phases"]} if d.get("phases") else {})}}
-        out.update(self._more_intents(f, res, out.get("car")))
+        out.update(self._more_intents(f, res, out.get("car"), reserve))
         return out
+
+    SHORT_S = 300  # a car on the sun may fall short of its lowest step this long (a cloud) - then it stops
+
+    def _batt_reserve(self, f: dict[str, Any], policy: Any) -> float | None:
+        """The sun kept for the house battery before a car gets any (W) - None when it isn't kept (it may charge from
+        the grid, or it is full). The battery's full charge power, or less when it takes less (battfull.py)."""
+        from .battfull import limit_w
+
+        if not self.engine or f.get("soc") is None:
+            return None
+        if getattr(self, "spill", None) is None:
+            from .battfull import Spill
+
+            self.spill = Spill()
+        full = self.spill.update(f, policy, time.time())
+        bat = self.engine.settings()
+        if bat.grid_charge or f["soc"] >= bat.max_soc - 1:
+            return None
+        w = bat.max_charge_kw * 1000
+        cap = None
+        if not f.get("batteries"):  # one battery: its own limit (with more, one pack's limit isn't all of them)
+            try:
+                cap = limit_w(self.ha.states, self._battery_volt())
+            except Exception:  # noqa: BLE001
+                cap = None
+        if cap is not None:
+            w = min(w, cap)
+        if full is not None:
+            w = min(w, full)
+        return w
+
+    def _short_ok(self, part: str) -> bool:
+        """A car on the sun keeps its margin below the lowest step only for a while: a cloud is bridged, but it
+        doesn't go on taking from the battery or the grid on "Sun"."""
+        since = getattr(self, "_short_since", {}).get(part)
+        return since is None or time.time() - since < self.SHORT_S
+
+    def _short_seen(self, part: str, d: dict[str, Any]) -> None:
+        if not hasattr(self, "_short_since"):
+            self._short_since = {}
+        if d.get("sun") and d.get("short"):
+            self._short_since.setdefault(part, time.time())
+        else:
+            self._short_since.pop(part, None)
 
     def _share(self, want: dict[str, Any], f: dict[str, Any]) -> dict[str, dict[str, Any]]:
         """More batteries: the same thing to all - the same level to charge to or hold at - with the power shared by
@@ -765,7 +1441,8 @@ class Controller:
             out[part] = {"intent": want["intent"], "ctx": c}
         return out
 
-    def _more_intents(self, f: dict[str, Any], res: dict[str, Any], first: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    def _more_intents(self, f: dict[str, Any], res: dict[str, Any], first: dict[str, Any] | None,
+                      reserve: float | None = None) -> dict[str, dict[str, Any]]:
         """The extra chargers, one after the other: charger 1 comes first, then 2 … - the sun's surplus and the room
         under the main fuse that the chargers before have taken are gone for the next. So the last one is turned
         down (and stopped) first."""
@@ -806,10 +1483,13 @@ class Controller:
                   "ev_follow_sun": c.get("follow_sun", st.get("ev_follow_sun", bool(self.ov.role("pv_power")))), "onoff": self.onoff(part),
                   "min_a": adapters.lowest_amps(getattr(self, "entities", {}).get(part, []), getattr(getattr(self, "ha", None), "states", {}))}
             cs["ev_mode"] = c.get("mode")  # each charger's own Cheapest/Sun choice
+            if reserve is not None:
+                cs["batt_sun_w"] = reserve  # the same sun kept for the house battery as for charger 1
             cs.update(self._phase_settings(part, cs))
             need = float((plan or {}).get("need_kwh") if (plan or {}).get("need_kwh") is not None else 1.0)
-            d = decide(flow, cs, planned, bool(c.get("now")), need, self._sun_on_more.get(part, False))
+            d = decide(flow, cs, planned, bool(c.get("now")), need, self._sun_on_more.get(part, False) and self._short_ok(part))
             self._sun_on_more[part], self.more_why[part] = d["sun"], d["why"]
+            self._short_seen(part, d)
             self._phase_seen(part, cs, d.get("phases"))
             want = {"intent": "charge" if d["charge"] else "stop", "ctx": {"current": d["current"], **({"phases": d["phases"]} if d.get("phases") else {})}}
             out[part] = want
@@ -856,15 +1536,17 @@ class Controller:
             key = want["intent"]
             if key == "hold" and want["ctx"].get("sell_sun") and steps.get("hold_sun"):
                 key = "hold_sun"
-            calls = self._clamp(adapters.resolve(steps.get(key) or steps.get("normal", []), self._pool(part), want["ctx"]))
+            calls = self._clamp(adapters.resolve(steps.get(key) or steps.get("normal", []), self._pool(part), want["ctx"], self.regs_for(part)))
             return self._fixed(part, want["intent"], calls)
         if part.startswith("car") and part != "car":
             return self._phase_call(part, want) + self._clamp(adapters.charger_calls(
                 want["intent"], self.entities.get(part, []), self.platforms.get(part), want["ctx"]["current"],
-                self.car_devices.get(part), self.ha.states, switch=self.auto_switch(part), chosen=self.chosen.get(part)))
+                self.car_devices.get(part), self.ha.states, switch=self.auto_switch(part), chosen=self.chosen.get(part),
+                shared_circuit=self._shared_circuit(part)))
         calls = self._clamp(adapters.charger_calls(
             want["intent"], self.entities["car"], self.platforms["car"], want["ctx"]["current"],
-            getattr(self, "car_device", None), self.ha.states, switch=self.auto_switch("car"), chosen=self.chosen.get("car")))
+            getattr(self, "car_device", None), self.ha.states, switch=self.auto_switch("car"), chosen=self.chosen.get("car"),
+            shared_circuit=self._shared_circuit("car")))
         # The charger test's steps are "start"/"stop" (selftest.py): an option it - or 3 other installations with the
         # same charger - found works is used instead.
         return self._phase_call("car", want) + self._fixed("car", "start" if want["intent"] == "charge" else "stop", calls)
@@ -904,8 +1586,27 @@ class Controller:
                 d["value"] = int(v) if float(v).is_integer() else v
         return calls
 
+    def _axle(self) -> None:
+        """An Axle grid event running: let go of the batteries; when it ends, everything is written again at once."""
+        from . import axle
+
+        w = self.__dict__.setdefault("axle_watch", axle.Watch())
+        try:
+            off = w.hands_off(self.ha.states, datetime.now().astimezone(), self.ov.flow())
+        except Exception:  # noqa: BLE001 - never in the way of the round
+            _LOGGER.debug("Axle check failed", exc_info=True)
+            off = False
+        if w.was and not off:
+            _LOGGER.info("The Axle event is over - Energy Pilot takes the battery again")
+            for p in ["battery", *self.bat_parts()]:
+                self.last.pop(p, None)
+        elif off and not w.was:
+            _LOGGER.info("Axle grid event - Energy Pilot lets go of the battery until it ends")
+        w.was = self.axle_off = off
+
     async def tick(self, parts: tuple[str, ...] | None = None) -> None:
         testing = getattr(self, "testing", set())
+        self._axle()
         for part, want in self.intents().items():
             if part in testing or (part.startswith("car") and "car" in testing):
                 continue  # the test drives it now (selftest.py)
@@ -916,9 +1617,11 @@ class Controller:
             mode = self.mode(part)
             if mode == "off":
                 continue
+            if mode == "control" and part in (self.ov.settings.get("owner_pending") or []):
+                await self._owner_snapshot(part)
             prev = self.last.get(part)
             if self.is_battery(part):
-                want = steady(prev, want)
+                want = self._guard(part, steady(prev, want, self._eeprom_floor(part)))
             calls = self.calls(part, want)
             prof = self._prof(part)
             # Changed when something else would be written: the level or a clock in the context that no call uses
@@ -952,10 +1655,18 @@ class Controller:
                 force = self._forced(prof) and self.is_battery(part)
                 if self.is_battery(part):
                     async with self._lock():
-                        entry["result"] = await self._send_kept(prof, calls, force)
+                        if self._leaves(part):
+                            continue  # shadow was chosen while this round waited: the hand-back has the last word
+                        entry["result"] = await self._send_kept(prof, calls, force, part)
                 else:
-                    entry["result"] = await self._send(calls)
-                if entry["result"] != "ok":  # what failed, for the developer's view of the brand (setupinfo.py)
+                    if self._leaves(part):
+                        continue
+                    entry["result"] = await self._send(calls, part=part)
+                # Not taken several rounds in a row: the user is told (the self-check), not only the developer's view.
+                fails = self.__dict__.setdefault("fails", {})
+                if entry["result"] != "stopped":
+                    fails[part] = 0 if entry["result"] == "ok" else fails.get(part, 0) + 1
+                if entry["result"] not in ("ok", "stopped"):  # what failed, for the developer's view of the brand (setupinfo.py)
                     errs = getattr(self, "part_errors", None)
                     if errs is None:
                         errs = self.part_errors = {}
@@ -1093,6 +1804,9 @@ class Controller:
         else one that 3 other installations with the same profile found (telemetry.py) - only when this inverter
         offers it, and never one the user undid."""
         fx = (((self.ov.settings.get("profile_fixes") or {}).get(part) or {}).get(intent)) or {}
+        # Only a fix for the option the profile sends now, and never the other way: a fix found for an older profile
+        # (hold was "Feed-in First") made hold "Force Charge" and normal "Force Discharge" on a Fox (#84).
+        fx = {e: v for e, v in fx.items() if safe_shared_fix(intent, str(v.get("from")), str(v.get("to")))}
         key = self.profile_key(part) if self.is_battery(part) else f"car:{self.platforms.get(part) or ''}"
         shared = [f for f in ((self.ov.settings.get("community") or {}).get("fixes") or [])
                   if f.get("profile") == key and f.get("intent") == intent
@@ -1102,7 +1816,7 @@ class Controller:
         out = []
         for c in calls:
             e = c["data"].get("entity_id")
-            if c.get("service") == "select_option" and e in fx:
+            if c.get("service") == "select_option" and e in fx and str(fx[e].get("from")) == str(c["data"].get("option")):
                 c = {**c, "data": {**c["data"], "option": fx[e]["to"]}}
             elif c.get("service") == "select_option":
                 opts = ((self.ha.states.get(e) or {}).get("attributes") or {}).get("options") or []
@@ -1142,6 +1856,8 @@ class Controller:
             if (not prof.get("reassert_s") or not prev or prev.get("mode") != "control" or "result" not in prev
                     or self.mode(part) != "control" or self.blocked(part) or self._lock().locked()):
                 continue
+            if prev.get("intent") not in (None, "normal") and hasattr(self.ov, "gone_roles") and self.ov.gone_roles():
+                continue  # a chosen sensor is gone: the round puts the battery to normal (_guard), the old order isn't kept
             ids = {c["data"].get("entity_id") for c in prev["calls"] if isinstance(c["data"].get("entity_id"), str)}
             state = {e: (self.ha.states.get(e) or {}).get("state") for e in ids}
             down = {e for e, v in state.items() if v == "unavailable"}
@@ -1159,51 +1875,117 @@ class Controller:
             if why == "back":
                 _LOGGER.info("%s controls are back (%s) - set again", part, ", ".join(sorted(back)))
             async with self._lock():
+                if self._leaves(part):
+                    continue
                 if why == "due":
-                    prev["result"] = await self._send_kept(prof, prev["calls"], self._forced(prof))
+                    prev["result"] = await self._send_kept(prof, prev["calls"], self._forced(prof), part)
                 else:
-                    prev["result"] = await self._send(prev["calls"], force=True)
+                    prev["result"] = await self._send(prev["calls"], force=True, part=part)
             prev["t"] = time.time()
             self._note_resent(part, why)
 
-    async def _send_kept(self, prof: dict[str, Any], calls: list[dict[str, Any]], force: bool) -> str:
+    async def _send_kept(self, prof: dict[str, Any], calls: list[dict[str, Any]], force: bool, part: str | None = None) -> str:
         """Forced writes limited to the profile's "keepalive_only" (SolarEdge: the timer and the command) - the rest sits
         in the inverter's flash and is written only when it changed."""
         only = prof.get("keepalive_only")
         if not force or not only:
-            return await self._send(calls, force=force)
+            return await self._send(calls, force=force, part=part)
         hit = lambda c: any(re.search(r, str((c.get("data") or {}).get("entity_id") or "")) for r in only)  # noqa: E731
-        rest = await self._send([c for c in calls if not hit(c)])
-        kept = await self._send([c for c in calls if hit(c)], force=True)
+        rest = await self._send([c for c in calls if not hit(c)], part=part)
+        kept = await self._send([c for c in calls if hit(c)], force=True, part=part)
         return kept if rest == "ok" else rest
 
-    async def _send(self, calls: list[dict[str, Any]], force: bool = False) -> str:
+    async def _send(self, calls: list[dict[str, Any]], force: bool = False, part: str | None = None) -> str:
         """Send the calls - only those whose value isn't already set (some links, like Solarman, drop writes now
         and then, so fewer writes is safer), or all of them when forced. A value that didn't stick is sent once more."""
         todo = list(calls) if force else [c for c in calls if not self._matches(c)]
+        orig = list(todo)
+        todo = await self._fresh_bits(orig)
+        dropped = len(orig) - len(todo)  # a shared register that couldn't be read first: not written, and not "ok"
+        replaced = [c for c in orig if c not in todo]
+        calls = [c for c in calls if c not in replaced] + [c for c in todo if c not in calls]
         self.last_send_error = None
+        self.last_split = False
         for attempt in range(2):
             raised = []
-            for c in todo:
+            for c in list(todo):
+                if part and self._leaves(part):
+                    return "stopped"  # shadow chosen meanwhile: nothing more of this round is written (the hand-back has the last word)
+                singles = self._split(c) if not attempt else []
+                one_by_one = bool(singles) and (c["data"].get("device") in (self.ov.settings.get("reg_single") or {}))
                 try:
+                    if one_by_one:
+                        raise _OneByOne  # this inverter is known to refuse the block: straight to single writes
                     await self.ha.call_service(c["domain"], c["service"], dict(c["data"]))
                     await asyncio.sleep(1.5)  # inverters take one change at a time
                 except Exception as err:  # noqa: BLE001
+                    if singles:
+                        if not await self._send_singles(singles):
+                            return f"failed: {c['domain']}.{c['service']}"  # (never the refused block again: left in Auto)
+                        # Refused in one write, taken register by register (kept that way for this inverter). Read
+                        # back as what was meant - the passing Auto at the start is not a setting.
+                        mode = singles[-1]
+                        meant = [s for s in singles[:-1] if s["data"] != {**mode["data"], "values": [0]}] + [mode]
+                        todo[todo.index(c):todo.index(c) + 1] = meant
+                        calls = [y for x in calls for y in (meant if x == c else [x])]
+                        continue
                     _LOGGER.warning("Control call %s.%s failed: %s", c["domain"], c["service"], err)
                     self.last_send_error = f"{c['domain']}.{c['service']}: {err}"[:300]
                     raised.append(c)
                     if attempt:
                         return f"failed: {c['domain']}.{c['service']}"
             if not todo:
-                return "ok"
+                return "failed: a register couldn't be read before writing" if dropped else "ok"
             await asyncio.sleep(15)
+            if part and self._leaves(part):
+                return "stopped"
             # A call that raised is tried once more - a service can't be read back, so it would otherwise count as done.
-            todo = [c for c in calls if self._matches(c) is False or c in raised]
+            # A register written straight to the inverter is read back: one it quietly ignored is written again too.
+            off = await self._registers_off([c for c in todo if c not in raised])
+            todo = [c for c in calls if self._matches(c) is False or c in raised or c in off]
+            todo = await self._fresh_bits(todo)  # a shared register read again before it is written again
             if not todo:
-                return "ok"
+                return "failed: a register couldn't be read before writing" if dropped else "ok"
             if not attempt:
                 _LOGGER.info("Not taken, sending again: %s", ", ".join(c["data"].get("entity_id", "") for c in todo))
         return "not_confirmed"
+
+    @staticmethod
+    def _split(c: dict[str, Any]) -> list[dict[str, Any]]:  # (the block is still merged: written apart in _send)
+        """A block written to the inverter's registers in one go, as single writes: the first register (the mode) last,
+        so the inverter only switches once the settings under it are in place. [] when it isn't such a block."""
+        d = c.get("data") or {}
+        vals = d.get("values") or []
+        if c.get("domain") != "solarman" or c.get("service") != "write_multiple_registers" or len(vals) < 2:
+            return []
+        field = "address" if "address" in d else "register"
+        one = lambda i, v=None: {**c, "data": {**d, field: int(d[field]) + i, "values": [vals[i] if v is None else v]}}  # noqa: E731
+        # Auto (0) first: the inverter is never left running half-set windows should a write in between fail
+        return ([one(0, 0)] if vals[0] != 0 else []) + [one(i) for i in range(1, len(vals))] + [one(0)]
+
+    async def _send_singles(self, singles: list[dict[str, Any]]) -> bool:
+        """The single writes, in order; True when the inverter took every one (then it is remembered for this inverter)."""
+        try:
+            for x in singles:
+                await self.ha.call_service(x["domain"], x["service"], dict(x["data"]))
+                await asyncio.sleep(1.5)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("The inverter refused its registers one by one too: %s", err)
+            self.last_send_error = f"solarman.write_multiple_registers: {err}"[:300]
+            first = singles[-1]  # the mode register: back to Auto, whatever was written before
+            try:
+                await self.ha.call_service(first["domain"], first["service"], {**first["data"], "values": [0]})
+            except Exception:  # noqa: BLE001 - the next round tries again
+                pass
+            return False
+        dev = (singles[0].get("data") or {}).get("device")
+        one = dict(self.ov.settings.get("reg_single") or {})
+        if dev and dev not in one:
+            one[dev] = time.time()
+            self.ov.save({"reg_single": one})
+            _LOGGER.info("The inverter refused its registers in one write but took them one by one - written that way from now on")
+        self.last_split = True
+        return True
 
     def _matches(self, c: dict[str, Any]) -> bool | None:
         """Has this control the wanted value already? None: it can't be read back (a switch, a service)."""
@@ -1290,7 +2072,13 @@ class Controller:
 
     async def recheck(self) -> None:
         """Every minute: a battery value that held and then changed by itself (the inverter left its slot) is found
-        within a minute, not at the next round - the round then sets it again (see tick)."""
+        within a minute, not at the next round - the round then sets it again (see tick). An Axle event that just
+        ended gives the battery back within the minute too."""
+        was = getattr(self, "axle_off", False)
+        self._axle()
+        if was and not self.axle_off and self.mode("battery") == "control":
+            await self.tick(("battery",))
+            return
         prev = self.last.get("battery")
         if (not prev or prev.get("result") != "ok" or self.mode("battery") != "control" or self.blocked("battery")
                 or "battery" in getattr(self, "testing", set()) or time.time() - prev["t"] < 60 or self._lock().locked()):
@@ -1328,6 +2116,17 @@ class Controller:
                 out.append({"key": "other_control", "level": "warn", "vals": {"list": names}, "goto": "battery"})
         if now_t < getattr(self, "safe_until", {}).get("battery", 0):
             out.append({"key": "acting_wrong", "level": "warn", "vals": {"intent": getattr(self, "safe_why", "")}, "goto": "battery"})
+        for part, n in (getattr(self, "fails", None) or {}).items():
+            if n >= NOT_TAKEN and self.mode(part) == "control" and self.is_battery(part):
+                out.append({"key": "not_taken", "level": "warn", "vals": {}, "goto": "battery"})
+                break
+        due = (self.ov.settings.get("hand_back_due") or {}) if isinstance(getattr(self.ov, "settings", None), dict) else {}
+        if any(isinstance(d, dict) and int(d.get("tries") or 0) >= 2 for d in due.values()):
+            out.append({"key": "hand_back_open", "level": "warn", "vals": {}, "goto": "battery"})
+        gone = getattr(self.ov, "gone_roles", lambda: {})() if hasattr(self.ov, "gone_roles") else {}
+        if gone and any(self.mode(p) == "control" for p in ["battery", *self.bat_parts()]):
+            out.append({"key": "sensor_gone", "level": "warn", "goto": "battery",
+                        "vals": {"list": ", ".join(e for ids in gone.values() for e in ids)}})
         if getattr(self, "car_stuck", {}).get("car"):
             out.append({"key": "charger_stuck", "level": "info", "vals": {}, "goto": "car"})
         pm = str((self.ha.states.get("select.predbat_mode") or {}).get("state") or "")
@@ -1366,16 +2165,46 @@ class Controller:
     async def release(self) -> None:
         """Back to shadow: the battery is put back to normal first. A charger is left as it is - unless it has its own
         planning (evcc), which it gets back."""
-        wants = self.intents()
-        for part in ["battery", *self.bat_parts()]:
-            if self.mode(part) == "control" and not self.blocked(part) and (want := wants.get(part)):
-                await self._send(self.calls(part, {**want, "intent": "normal"}) + self._restore(part, "normal"))
+        leaving = {p for p in self.parts() if self.mode(p) == "control"}
+        self._leaving_parts().update(leaving)  # a round writing now gives way (see hand_back)
+        async with self._lock():
+            wants = self.intents()
+            for part in ["battery", *self.bat_parts()]:
+                if part in leaving and not self.blocked(part) and (want := wants.get(part)):
+                    calls = self._with_owner(part, self.calls(part, {**want, "intent": "normal"}) + self._restore(part, "normal"))
+                    await self._hand_back_send(part, calls, self.__dict__.pop("_owner_calls", None))
         for part in ["car", *self.car_parts()]:
-            if self.mode(part) == "control" and not self.blocked(part) and (calls := self._charger_hand_back(part)):
-                await self._send(self._clamp(calls))
+            if part in leaving and not self.blocked(part):
+                calls = self._clamp(self._with_owner(part, self._charger_hand_back(part))) + (self.__dict__.pop("_owner_calls", None) or [])
+                if not calls or await self._send(calls, force=True) == "ok":
+                    self._owner_done(part)
         modes = {p: "shadow" for p in self.parts()}
-        self.ov.save({"control": modes})
+        self.ov.save({"control": modes, "owner_pending": []})
+        self._leaving_parts().clear()
         self.last.clear()
+
+    def fallback(self, part: str, want: dict[str, Any] | None) -> list[dict[str, Any]] | None:
+        """The guard's way back (the Energy Pilot integration in Home Assistant): the calls that put a battery back to
+        normal, while Energy Pilot holds it in another mode. Many inverters keep a forced mode until told otherwise
+        (a Powerwall's reserve, Enphase's grid charging) - should Energy Pilot stop answering, Home Assistant sends
+        these by itself. None: nothing to guard (not controlling, or already normal)."""
+        if not self.is_battery(part) or self.mode(part) != "control" or self.blocked(part) or not want:
+            return None
+        if not (adapters.PROFILES.get(self.profile_key(part) or "") or {}).get("guard"):
+            return None  # only where "normal" is the same few plain settings every time (not a Victron setpoint, a
+            # Deye register word or a power that follows the house): there sending it blind is safe
+        sent = (getattr(self, "last", None) or {}).get(part) or {}
+        if want.get("intent") == "normal" and (not sent or (sent.get("intent") == "normal" and sent.get("result") == "ok")):
+            return None  # normal, and normal was what was sent last - and taken
+        try:
+            calls = self.calls(part, {**want, "intent": "normal"})
+        except Exception:  # noqa: BLE001 - no way back worked out: nothing to send
+            return None
+        return [{"domain": c["domain"], "service": c["service"], "data": c.get("data") or {}} for c in calls] or None
+
+    def guarded(self) -> bool:
+        """The integration asked in with the guard on within the last two minutes."""
+        return time.time() - float(getattr(self, "guard_seen", 0) or 0) < 120
 
     def status(self) -> dict[str, Any]:
         wants = self.intents()
@@ -1390,14 +2219,23 @@ class Controller:
                 "calls": self.calls(part, want) if want else [], "log": list(self.log.get(part, []))[:20],
                 "entities": self.entities.get(part, []),
             }
+            if (snap := (self.ov.settings.get("owner_settings") or {}).get(part)):
+                # What is put back when Energy Pilot lets go (shown under the part, folded)
+                out[part]["owner"] = {"at": snap.get("at"), "values": snap.get("values") or {},
+                                      "regs": len(snap.get("regs") or {})}
             if part in names:
                 out[part].update(name=names[part], why=self.more_why.get(part, ""))
+            if (fb := self.fallback(part, want)) is not None:
+                out[part]["fallback"] = fb
+            if self.is_battery(part):
+                out[part]["guardable"] = bool((adapters.PROFILES.get(self.profile_key(part) or "") or {}).get("guard"))
             if part.startswith("bat"):
                 key = self.profile_key(part)
                 prof = adapters.PROFILES.get(key or "") or {}
                 out[part].update(name=self._extra_battery(part).get("name") or "", profile={
                     "key": key, "name": prof.get("name"), "model": (self.bat_info.get(part) or {}).get("model"),
                     "tested": bool(prof.get("tested")) if key else None, "check": self.check(part)})
+        out["guard"] = self.guarded()
         out["car_parts"] = self.car_parts()
         out["bat_parts"] = self.bat_parts()
         key = self.profile_key()
@@ -1406,6 +2244,10 @@ class Controller:
                           "choices": {k: p["name"] for k, p in sorted(adapters.PROFILES.items(), key=lambda kv: kv[1]["name"].lower())},
                           "tested_keys": [k for k, p in adapters.PROFILES.items() if p.get("tested")],
                           "model": self.model, "tested": bool(prof.get("tested")) if key != "custom" else None, "check": self.check(),
+                          "help": self.missing_help(), "registers": (self.regs_for() or {}).get("definition"),
+                          # several inverters with controls: which one Energy Pilot steers (the owner picks)
+                          "devices": getattr(self, "control_devices", []), "device_chosen": self.ov.settings.get("battery_control_device"),
+                          "hints": self.hints(),
                           # how many other installations with this profile have run the self-test (telemetry.py)
                           "community": ((self.ov.settings.get("community") or {}).get("tested") or {}).get(key or "")}
         # For "Chosen by you": every control in Home Assistant - the inverter's own first - not only the device
@@ -1418,9 +2260,10 @@ class Controller:
 
 def _num(v: Any) -> float | None:
     try:
-        return float(v)
+        f = float(v)
     except (TypeError, ValueError):
         return None
+    return f if math.isfinite(f) else None
 
 
 def _negative(entity: str, value: Any) -> bool:

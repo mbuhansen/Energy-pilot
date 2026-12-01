@@ -2,6 +2,157 @@
 
 Newest first. Each version lists what changed since the one before.
 
+## 0.132.0 – 2026-12-01
+
+- Axle Energy grid events (UK): found by itself through Home Assistant's Axle Energy integration. The battery is filled before an export event, and Energy Pilot leaves the battery to Axle while the event runs, then takes over again at once when it ends. If Axle doesn't run the battery within 10 minutes, Energy Pilot runs the event itself. Import events are planned as free power.
+- Safer self-test fixes: a fix the test found earlier is only used for the setting it was found for, and the test never "fixes" hold or normal into discharging (or selling into charging). On one Fox ESS, old fixes had made normal Force Discharge.
+
+## 0.131.0 – 2026-11-30
+- Front page: "Arrange cards" at the bottom lets you put the cards in your own order with arrows, and hide the ones you don't need with the eye. The order is kept in Energy Pilot, so it's the same on every phone. "Reset" brings the usual order back, and new cards from updates take their usual place
+
+## 0.130.8 – 2026-11-30
+- Car: the "Ready at" field is always on the car card, also without a helper or a list of cars – before, it only showed once a time was saved, and a time could only be saved in that field. Energy Pilot keeps the time itself
+
+## 0.130.7 – 2026-11-30
+- Sofar ME 3000-SP / ZCS 3000SP: a time window not in use is now a valid minute at 0 W, not 00:00–00:00, which the inverter refused together with the whole write. If the inverter still won't take its timed settings in one write, they are written one at a time (Auto first, the mode last), and that is remembered for this inverter
+- Test your system: a step fails at once when the inverter refuses a register write – before, a battery that was resting anyway could pass "hold". Settings written straight to the inverter's registers are saved before the test and put back after it
+
+## 0.130.6 – 2026-11-30
+- Electricity deals (Denmark): deals with a fixed monthly sum and nothing per kWh are no longer compared – their use limit isn't in the public data, so they always looked cheapest for a house. Intro prices that only last a few months are left out too. Your own deal is still shown, whatever it is
+- The sensor "House use today" (used so far plus the rest of today's forecast) no longer counts as a meter in Home Assistant's statistics, which took every small dip for a new meter. Old wrong totals can be removed under Developer tools → Statistics
+- Companion 1.6.1
+
+## 0.130.5 – 2026-11-30
+- Battery plan: when the battery covers the house, the plan now counts that it covers all of it, the way the inverter really does. Before, it planned to use a little in many cheaper day hours, while the battery really covered everything then and ran empty before the dearest evening hours. Now the dearest hours get the battery first, and what is left goes to the next dearest
+
+## 0.130.4 – 2026-11-30
+- Sofar ME 3000-SP / ZCS 3000SP: Work Mode and the timed charge and discharge settings are written together in one go – one by one, the inverter refused them
+- Self-test: when a step fails, a real "Send report" button now sits right under the message
+
+## 0.130.3 – 2026-11-30
+- Stop selling: a value is kept inside what the setting allows. An export limit that can't go down to 0 is no longer written again and again – it is shown as not possible here, and selling isn't shown as stopped
+- Chargers: a switch for a mode, a lock, a light or a schedule is never picked to start and stop charging
+- Self-test: a charger that was slow to confirm no longer counts as "refused", "offline" only when it was offline before the test step, and a charger that only switches on and off skips the slow-charging step
+
+## 0.130.2 – 2026-11-30
+- A car on "Sun" no longer waits for a battery that is full in practice: when the house sells sun while the battery takes almost nothing (many stop near 98 %, or slow down near full), the car gets that sun. The battery keeps what it takes and gets the sun first again when it takes more
+- Uses the battery's own charge limit when the inverter reports it
+- On "Sun", a car below its lowest charging step keeps going through a cloud for up to 5 minutes, then stops – it no longer goes on taking a little from the battery or the grid
+- Extra chargers keep the same sun for the house battery as charger 1
+
+## 0.130.1 – 2026-11-29
+- "Saved yesterday" now counts what is left in the battery at the end of the day, at what refilling it costs. A day that ended with more in the battery than it started (power bought for the next day) could show a loss
+
+## 0.130.0 – 2026-11-29
+- Guard: with a Tesla Powerwall or an Enphase battery, the Energy Pilot integration in Home Assistant puts the battery back to normal by itself if Energy Pilot hasn't answered for 10 minutes – once, only plain settings, and kept over a restart of Home Assistant. Shown under Control (needs integration 1.6.0)
+- A guessed price (tomorrow's, before the market publishes it) never counts dearer than the dearest known price, so a guess alone never keeps the battery from covering this evening
+- Cars: when the car won't be ready by its time, its card says how many kWh it will be short. With several chargers, the car with the least time to spare gets the main fuse's room first
+- Water heater with its tank temperature measured: learns how fast the tank cools and rests in the dear hours as long as it holds the heat (1–8 h), never lets the water fall below 45 °C, and – where its target can be set – heats 8 °C extra in the cheap hours just before a rest. The temperature is shown on its card
+- Self-test: a full car (or one at its own charge limit) is skipped as full instead of failed, and a charger that doesn't start is explained as such
+
+## 0.129.2 – 2026-11-29
+- Dashboard card: on meters that count buying as minus (SolaX/Solis PCC …), the grid now shows buying as buying – turned the same way as in the app
+- Ask Energy Pilot has a new look: a chat with bubbles, a round send button and three questions to tap
+
+## 0.129.1 – 2026-11-29
+- Sofar ME 3000-SP / HYD-ES / ZCS 3000SP: the serial number is now read from the inverter's input registers, where it is. It was read as holding registers, which the inverter refused, so the controls written by register were never used ("they couldn't be read")
+
+## 0.129.0 – 2026-11-29
+- Ask Energy Pilot in your own words on the front page – "why isn't the battery charging?" – answered by an AI Task you already have in Home Assistant (Google, OpenAI, a local one), from what Energy Pilot knows now. An AI Task only writes text, so it can't switch anything. No AI Task, no box – no API key in Energy Pilot
+- Share your own profile: when "Chosen by you" passes the self-test (normal, hold and charge), one tap sends it to the developer as ready code – only the controls as patterns and the test, no names – so the next version finds that inverter by itself for everyone
+
+## 0.128.3 – 2026-11-29
+- "Saving the power for later" now names the next hours the battery is kept for (e.g. "today 16–21"), not the dearest hour anywhere in the plan, which could be tomorrow after a night's charge
+
+## 0.128.2 – 2026-11-29
+- SolaX G4 (SolaX Modbus): while Energy Pilot holds the battery, the inverter stays in Self Use with its discharge floor raised to the level now – the battery doesn't discharge, but the sun keeps charging it instead of going to the grid. Your own floor is put back when Energy Pilot lets go. Before, the hold stopped solar charging too
+- That floor is kept in the inverter's permanent memory, so it is only rewritten when the battery has moved 3 %
+
+## 0.128.1 – 2026-11-29
+- Solarman inverters with a personal definition file (ZCS 3000SP / Sofar ME 3000-SP): the logger's serial number, which Home Assistant shows when the file has no serial-number sensor, is no longer compared with the inverter's own – so its registers can be used for the missing controls
+- When the registers still can't be used, the app says why: they couldn't be read, the serial number doesn't match, or a value doesn't fit (and which)
+
+## 0.128.0 – 2026-11-29
+- New action for automations: `energy_pilot.charge_to` fills the battery to a level by a time, with an optional date – in the cheapest hours before it, once, then back to normal. Energy Pilot keeps control, so you don't have to turn it off before a planned power cut. `energy_pilot.cancel_charge_to` drops it; it shows under Battery targets, where ✕ removes it. Companion 1.5.0
+- A battery target is reached by its time, not a slot later, and one between two steps of the plan (95 %) is reached exactly
+- A target just past the known prices is planned for already, so it isn't left too late when the next prices come
+
+## 0.127.1 – 2026-11-29
+- Learning shows only what is used: the battery's efficiency is the one the plan works with (with where it comes from), and "Amount in the battery" says whether the inverter's counters or the battery's power is used
+- Rows in Learning wrap neatly on a phone instead of squeezing long names
+
+## 0.127.0 – 2026-11-29
+- What the power in your battery cost is now worked out from your inverter's own kWh counters when it has them – found by themselves (the Energy dashboard's battery first, then your inverter's own), and only used after they have shown they agree with the battery's power both ways. A counter that stops, jumps or no longer agrees is let go, and the battery's power is used as before
+- The cost price follows the battery's level: power in the battery the ledger couldn't follow (from before it started, or a missed charge) is taken in when the battery has stood still for half an hour, and shown as estimated
+- The battery's round trip measured on the grid is now used by the plan, a little more with each measurement (between 75 % and 97 %), and only with a real grid meter
+- "Cheapest hour" shows the cheapest coming hour – before, it could show the first of the cheapest hours. Companion 1.4.1
+- Registers written straight to a Solarman inverter are read back to check they took; a hint for GoodWe ET without its EMS controls
+
+## 0.126.0 – 2026-11-28
+- Your own settings come back: when Energy Pilot takes over the battery (or the car's charger), it writes down how your inverter was set – modes, time slots, programmes, limits, also the registers it writes itself – and puts it all back when you turn control off or a trial ends. Shown under the part in Control. (Not when Energy Pilot only restarts: it takes over again when it's back)
+- Two or more inverters with controls (two Deye in parallel, a Huawei cascade …): the app shows them and you pick which one Energy Pilot steers. With one inverter nothing changes
+- Plain hints for pitfalls found in users' own reports: SolarAssistant's renamed Growatt mode, Home Assistant's built-in GoodWe without Eco control, SolaX remote control entities that are off by default, a new libbi without a charge target, Venus E mini firmware 301
+- Sofar G3 (Solarman): the mode is set before the powers – an ESI only takes them in Passive. Solis (Solis Modbus): the remote control is written again every 4 minutes, as it was seen dropping out after 5
+- Your settings and savings survive a power cut in the middle of saving: files are written whole or not at all, and a broken settings file is read from the copy before – before, Energy Pilot could start from scratch
+- Chargers checked against their integrations' own code: Wallbox no longer pauses when you picked its Pause/resume switch yourself; Hypervolt stops with the option its integration really has and never writes to a schedule session; Peblar is found in other languages and never takes the "always charge" switch; go-e never takes the load balancer's current
+- Zaptec: the current is found on the installation (also with the older charger – circuit – installation), not only on the charger; OCPP with several connectors starts and stops the right connector. A charger with everything on itself works as before
+- Two Easee chargers on the same circuit: the circuit's limit is left alone, so one car no longer slows the other down. One Easee works as before
+- Ohme, evcc and zappi are planned as what they are: full power when on, nothing when off
+
+## 0.125.0 – 2026-11-28
+- Works even when your inverter's integration lacks some controls: with the Solarman integration (davidrapan), a Sofar ME 3000-SP / HYD-ES / ZCS 3000SP or a Deye hybrid whose definition file is older or hand-made gets the missing controls written straight to the inverter's registers – the same values the controls would write. Only after reading the registers and checking that they really are that inverter's (its type or serial number, and values that fit); run the test first
+- When controls are missing, the app now says which inverter it looks like, which controls are missing in plain words, and on Solarman which definition file has them
+- A profile picked by an older version that misses its controls is replaced by the one made for your inverter's model
+- Every inverter profile checked against its integration's own code, and fixed where it was wrong:
+  - Found also when Home Assistant runs in another language: Huawei (grid charging), Tesla Powerwall, Growatt (cloud), Anker SOLIX, Victron GX, EP Cube
+  - E3DC: the mode is sent as text, as the integration wants – before, every command was refused
+  - Solis (SolaX Modbus): a grid charge picks "Backup/Reserve", not the variant that blocks grid charging, and the times are always sent with their update button
+  - Sofar (SolaX Modbus): the passive values are sent to the inverter with its update button – before, they stayed in Home Assistant
+  - Sungrow (sungrow-hass): hold uses Stop where the version has it, which doesn't run out after 30 minutes
+  - Sigenergy: hold needs the discharge limit (off by default in the integration) – the app says to turn it on, instead of holding without it
+  - SolaX Gen2/Gen3: a sale's 60-minute timer is cancelled on hold and charge too
+  - GivEnergy: selling at the planned power, not full power
+  - LuxPython with serial numbers in the entity names, SolaX remote control's "(mode 1)" names, Sunsynk three-phase's timer, EcoFlow PowerStream with a name of its own, Victron GX with its newer names
+  - Deye (ESPHome) holds 1 % above the level, like the other Deye profiles; MonitorMySolar puts your own feed-in setting back after selling
+
+## 0.124.0 – 2026-11-28
+- Ask your AI about Energy Pilot in your own words: "can I start the dishwasher now?", "why isn't the battery charging?", "when does the car charge?", "how much did we save this month?". The Energy Pilot integration (1.4.0) gives Home Assistant's AI assistants (Google, ChatGPT, Claude or a local one) tools to look it up – turn on "Energy Pilot" once in the assistant's settings. Only reads, never controls; without an AI nothing changes
+- When is it cheapest to start an appliance: counted for the whole run, with the share your own spare sun covers, never across a gap in the prices
+
+## 0.123.0 – 2026-11-28
+- When Energy Pilot lets go of the battery and the inverter doesn't confirm it's back to normal, it tries again every minute - also after a restart - until it takes. You're told if it keeps failing
+- While Energy Pilot controls the battery, a sensor you chose that disappears from Home Assistant is no longer swapped for a guess: the battery runs as normal and you're told which sensor is missing
+- If the battery's level becomes unknown during a grid charge, the battery goes back to normal instead of keeping the last order
+- New profile: Sofar ME 3000-SP / HYD-ES and ZCS Azzurro 3000SP through Solarman (davidrapan), using Work Mode and the timed charge window. Not yet tested on a real inverter - run the test under Control
+- Setup no longer asks you to install Solarman when you already have it on one of these inverters
+
+## 0.122.0 – 2026-11-28
+- After a gap in the prices, the next step in the plan isn't followed before its time - the battery runs as normal until it begins
+- Choosing shadow while a command to the car or the battery is being sent: the rest of that command is no longer written
+- Stop-selling: the export limit only counts as put back once it really shows the old value (not just when Home Assistant says done), and it is also put back when stop-selling is turned off
+- A battery is only counted as three-phase when the inverter shows both an L2 and an L3 - one alone isn't enough
+- "nan" or infinite prices, use or sun never reach the plan
+- The night update waits when Energy Pilot controls something but has no plan or no reading of the car
+- The night the clocks go back: both prices for 02:00 are kept (one was lost)
+- The ledger no longer stops on 29 February, and "Energy Pilot's own part" in all keeps the oldest days
+## 0.121.0 – 2026-11-28
+- A last check before every battery command: the power is kept within the battery and the export limit, and a command that breaks a rule (grid charging off, quiet hours, at the lowest or grid limit level, over the main fuse already, the level unknown) runs the battery as normal instead - whatever the plan says
+- "Car first" with a charger Energy Pilot switches itself: the car now gets the sun while the battery is charging, instead of waiting until the battery is full
+- A fixed price (an input_number or a sensor with one figure, no hourly list) is used for every hour, so there is a plan - before there were no prices and no plan at all
+## 0.120.0 – 2026-11-28
+- Safer control: a plan that has run out (no prices, or the planning stopped) is never followed on - the battery runs as normal until a new plan is there. Before, an old grid charge could go on at full power
+- Choosing shadow (or the end of a 24-hour trial) while a command is being sent: Energy Pilot waits for it and then puts the inverter back to normal, so the old order is never written again afterwards
+- Stop-selling: if the export limit can't be put back (the connection drops), it is tried again until it works - it no longer stays at 0. It is also put back when you switch to shadow while selling is stopped
+- A fixed sell price is now used by stop-selling: paid to sell means selling goes on, a fee above the price means it stops
+- Main fuse per phase: a sensor showing "nan" or "inf" is no longer read as a value, and a meter whose three phases have all stood still for 15 minutes (a P1 dongle gone) is no longer trusted
+- A battery is only counted as three-phase when the inverter shows its own L2 and L3 - a big single-phase hybrid was counted as three-phase, so the fuse guard allowed too much on one phase
+- Days when the clocks change: each price is on its own hour (Nord Pool lists of 23 or 25 prices were spread over 24 hours)
+- Power tariff (Belgium, Norway, Sweden): the new peak is counted once, as on the bill, not for every hour over it - plans are less over-careful and never choose one big peak over a few small ones
+- Car: an hour with some sun is priced as what it really costs (the sun's share plus the bought rest), so a cheaper grid hour is no longer passed over
+- Small batteries and machines: each one takes its share of the sun and of the room under the main fuse before the next is planned
+- The solar forecast no longer learns from hours where the sun was held back (selling stopped, or at the export limit) - those looked like cloudy hours and pulled the forecast down
+- "Energy Pilot's own part" is shown as a range (e.g. 280–340), since what the power left in the battery is worth isn't certain
+- New warning when the inverter refuses Energy Pilot's commands three times in a row
 ## 0.119.1 – 2026-11-27
 - Faster updates: the large part of the add-on (the maths libraries) is kept between versions, so an update only downloads what changed. The first update after this one still downloads it all once
 ## 0.119.0 – 2026-11-27

@@ -26,8 +26,16 @@ def test_growatt_from_your_entities():
 def test_other_brands_and_custom():
     solax = ["select.solax_charger_use_mode", "select.solax_manual_mode_select"]
     assert adapters.guess_profile(solax, {"solax_modbus"}) == "solax_modbus"
-    hold = adapters.resolve(adapters.PROFILES["solax_modbus"]["hold"], solax, CTX)
-    assert [c["data"]["option"] for c in hold] == ["Manual Mode", "Stop Charge and Discharge"]
+    p = adapters.PROFILES["solax_modbus"]
+    old = adapters.resolve(p["hold_without"][1], solax, CTX)  # an integration without the discharge floor: as before
+    assert [c["data"]["option"] for c in old] == ["Manual Mode", "Stop Charge and Discharge"]
+    # with it (#56): Self Use, the floor at the level now - no discharge, and the sun still charges (no selling)
+    g4 = solax + ["number.solax_selfuse_discharge_min_soc"]
+    assert adapters.guess_profile(g4, {"solax_modbus"}) == "solax_modbus"
+    hold = adapters.resolve(p["hold"], g4, CTX)
+    assert hold[0]["data"]["option"] == "Self Use Mode"
+    assert hold[1]["data"] == {"entity_id": "number.solax_selfuse_discharge_min_soc", "value": 62}
+    assert adapters.resolve(p["normal"], g4, CTX)[1]["data"]["value"] == 10
     huawei = adapters.resolve(adapters.PROFILES["huawei_solar"]["charge"], [], {**CTX, "device_id": "abc123"})
     assert huawei == [{"domain": "huawei_solar", "service": "forcible_charge_soc", "data": {"device_id": "abc123", "target_soc": 90, "power": 2400}}]
     custom = adapters.resolve([("select.my_inverter_mode", "select", "Force"), ("number.my_target", "number", "{target}")],
@@ -162,9 +170,9 @@ def test_sofar_passive_mode():
     steps = {i: p[i] for i in ("normal", "hold", "charge")}
     assert adapters.missing(adapters.check(steps, so)) == []
     charge = adapters.resolve(p["charge"], so, CTX)
-    assert [c["data"].get("value", c["data"].get("option")) for c in charge] == [2400, 2400, "Passive"]
+    assert [c["data"].get("value", c["data"].get("option")) for c in charge] == [2400, 2400, "Passive", 2400, 2400]  # powers, mode, powers again
     hold = adapters.resolve(p["hold"], so, {**CTX, "max_charge_w": 3000})
-    assert [c["data"].get("value", c["data"].get("option")) for c in hold] == [0, 3000, "Passive"]
+    assert [c["data"].get("value", c["data"].get("option")) for c in hold] == [0, 3000, "Passive", 0, 3000]
     assert adapters.resolve(p["normal"], so, CTX)[0]["data"]["option"] == "Self Use"
 
 
@@ -179,8 +187,10 @@ def test_profiles_from_the_integrations_own_names():
                                    "charge", "select.solaredge_b1_ac_charge_policy", "Always Allowed"),
         "foxess_modbus": (["select.work_mode", "number.min_soc_on_grid", "number.force_charge_power", "number.force_charge_max_soc"], "charge", "number.force_charge_max_soc", 90),
         "sigen": (["switch.sigen_plant_remote_ems_controlled_by_home_assistant", "select.sigen_plant_remote_ems_control_mode",
-                   "number.sigen_plant_ess_max_charging_limit"], "charge", "number.sigen_plant_ess_max_charging_limit", 2.4),
-        "sofar_solax": (["select.sofar_energy_storage_mode", "number.sofar_passive_mode_battery_power_min", "number.sofar_passive_mode_battery_power_max"],
+                   "number.sigen_plant_ess_max_charging_limit", "number.sigen_plant_ess_max_discharging_limit"], "charge",
+                  "number.sigen_plant_ess_max_charging_limit", 2.4),
+        "sofar_solax": (["select.sofar_energy_storage_mode", "number.sofar_passive_mode_battery_power_min", "number.sofar_passive_mode_battery_power_max",
+                         "button.sofar_passive_mode_battery_charge_discharge"],
                         "charge", "select.sofar_energy_storage_mode", "Passive Mode"),
         "tesla": (["number.my_home_backup_reserve", "switch.my_home_allow_charging_from_grid", "select.my_home_operation_mode"],
                   "charge", "number.my_home_backup_reserve", 90),
@@ -398,7 +408,8 @@ def test_alphaess_windows_never_overlap_and_carry_power():
 
     w = adapters.alpha_windows(datetime(2026, 11, 14, 11, 22))
     assert {k: v for k, v in w.items() if not k.endswith(("_h", "_m"))} == {"now_from": "10:45", "now_to": "15:15", "now2_from": "00:00", "now2_to": "00:00", "park_c_from": "23:15", "park_c_to": "23:30",
-                 "park_d_from": "23:45", "park_d_to": "00:00", "lease_from": "09:15", "lease_to": "12:30"}
+                 "park_d_from": "23:45", "park_d_to": "00:00", "lease_from": "09:15", "lease_to": "12:30",
+                 "park1_from": "23:00", "park1_to": "23:01", "park2_from": "23:30", "park2_to": "23:31"}
     ctx = {"serial": "ALD1", "min_soc": 10, "soc": 43, "target": 80, "power_w": 2500, "max_charge_w": 3000, "max_power_w": 3000, **w}
     prof = adapters.PROFILES["alphaess"]
     for intent in ("normal", "hold", "charge"):
@@ -466,7 +477,7 @@ def test_hypervolt_full_power_at_the_current_and_stops_by_activation_mode():
     assert [(c["data"].get("entity_id"), c["data"].get("option", c["data"].get("value"))) for c in calls] == [
         ("select.hypervolt_charge_mode", "Boost"), ("number.hypervolt_max_current", 16), ("select.hypervolt_activation_mode", "Plug and Charge")]
     stop = adapters.charger_calls("stop", ents, "hypervolt_charger", 16)
-    assert [(c["data"]["entity_id"], c["data"]["option"]) for c in stop] == [("select.hypervolt_activation_mode", "Schedule Charge")]
+    assert [(c["data"]["entity_id"], c["data"]["option"]) for c in stop] == [("select.hypervolt_activation_mode", "re:^schedule")]
 
 
 def test_predbat_holds():
@@ -533,3 +544,108 @@ def test_givenergy_without_pause_mode_holds_with_the_discharge_limit():
     assert lim("export")["number.givenergy_ce123_battery_discharge_power_limit"] > 0
     # without the discharge limit it isn't controlled at all - never half a hold
     assert adapters.missing(adapters.check({i: p[i] for i in ("normal", "hold", "charge")}, ge[:1], p["optional"]))
+
+
+def test_sofar_me3000_zcs_through_solarman():
+    # ZCS Azzurro 3000SP = Sofar ME 3000-SP (davidrapan's sofar_hybrid): Work Mode and one timed window, no passive power.
+    ents = ["select.zcs_work_mode", "time.zcs_timed_charge_start", "time.zcs_timed_charge_end", "time.zcs_timed_discharge_start",
+            "time.zcs_timed_discharge_end", "number.zcs_timed_charge_power", "number.zcs_timed_discharge_power"]
+    assert adapters.guess_profile(ents, {"solarman"}, "sofar_hybrid") == "sofar_me"
+    p = adapters.PROFILES["sofar_me"]
+    ctx = {**CTX, "lease_from": "02:00", "lease_to": "05:00", "park1_from": "14:00", "park1_to": "14:01",
+           "park2_from": "14:30", "park2_to": "14:31"}
+    charge = {c["data"]["entity_id"]: c["data"] for c in adapters.resolve(p["charge"], ents, ctx)}
+    assert charge["number.zcs_timed_charge_power"]["value"] == 2400
+    assert charge["time.zcs_timed_charge_start"]["time"] == "02:00:00" and charge["time.zcs_timed_charge_end"]["time"] == "05:00:00"
+    assert charge["select.zcs_work_mode"]["option"] == "Timed"
+    order = [c["data"]["entity_id"] for c in adapters.resolve(p["charge"], ents, ctx)]
+    assert order[-1] == "select.zcs_work_mode" and order.index("time.zcs_timed_charge_end") < order.index("number.zcs_timed_charge_power")
+    assert charge["number.zcs_timed_discharge_power"]["value"] == 0
+    hold = {c["data"]["entity_id"]: c["data"] for c in adapters.resolve(p["hold"], ents, ctx)}
+    assert hold["number.zcs_timed_discharge_power"]["value"] == 0 and hold["time.zcs_timed_charge_end"]["time"] == "14:01:00"
+    # never a window that starts where it ends (00:00-00:00): the ME 3000-SP refuses the whole write (#79)
+    for steps in (hold, charge):
+        for w in ("charge", "discharge"):
+            assert steps[f"time.zcs_timed_{w}_start"]["time"] != steps[f"time.zcs_timed_{w}_end"]["time"]
+    assert adapters.resolve(p["normal"], ents, ctx)[0]["data"]["option"] == "Auto"
+
+
+
+def test_sigenergy_without_its_discharge_limit_says_so():
+    """The discharge limit is off by default in the integration - without it "hold" can't stop the battery."""
+    p = adapters.PROFILES["sigen"]
+    ents = ["switch.sigen_plant_remote_ems_controlled_by_home_assistant", "select.sigen_plant_remote_ems_control_mode",
+            "number.sigen_plant_ess_max_charging_limit"]
+    assert adapters.missing(adapters.check({i: p[i] for i in ("normal", "hold", "charge")}, ents, p.get("optional"))) \
+        == [r"number\..*ess_max_discharging_limit$"] * 2
+
+
+
+def test_sofar_solax_sends_the_passive_values_with_its_button():
+    """SolaX Modbus keeps the passive numbers until "Passive: Update Battery Charge/Discharge" writes them (0x1187)."""
+    p = adapters.PROFILES["sofar_solax"]
+    ents = ["select.sofar_energy_storage_mode", "number.sofar_passive_mode_battery_power_min",
+            "number.sofar_passive_mode_battery_power_max", "button.sofar_passive_mode_battery_charge_discharge"]
+    for intent in ("hold", "charge"):
+        calls = adapters.resolve(p[intent], ents, {"power_w": 2000, "max_charge_w": 3000})
+        assert calls[-1] == {"domain": "button", "service": "press", "data": {"entity_id": "button.sofar_passive_mode_battery_charge_discharge"}}
+
+
+def test_audit_fixes_names_and_values():
+    """Found in the integrations' own code (28 November): translated ids, the right option, text where text is wanted."""
+    e3 = adapters.resolve(adapters.PROFILES["e3dc_rscp"]["hold"], [], {"device_id": "d"})
+    assert e3[0]["data"]["power_mode"] == "1"  # a string: E3DC refuses a number
+    opts = ["Self-Use - No Grid Charging", "Backup/Reserve - No Grid Charging", "Backup/Reserve", "Off-Grid Mode"]
+    want = adapters.PROFILES["solis_solax_fb00"]["charge"][0][2][3:]
+    assert adapters.pick_option(want, opts) == "Backup/Reserve"
+    assert adapters.pick_option("^stop$||force.?charge", ["Self-consumption", "Force charge", "Stop"]) == "Stop"
+    assert adapters.pick_option("^stop$||force.?charge", ["Self-consumption", "Force charge"]) == "Force charge"
+    hu = adapters.PROFILES["huawei_solar"]
+    assert any(adapters.hit(st[0], "switch.tk_storage_charge_from_grid_function") for st in hu["charge"])
+    assert any(adapters.hit(st[0], "number.tk_backup_reserve_percent") for st in adapters.PROFILES["tesla"]["hold"])
+    assert any(adapters.hit(st[0], "time.lux_ab12345678_ac_charge_start1") for st in adapters.PROFILES["luxpython"]["charge"])
+    give = [st for st in adapters.PROFILES["givenergy_local"]["export"] if "discharge_power_limit" in st[0]]
+    assert give[0][2] == "{power_w}"  # the planned power, not full power
+
+
+def test_charger_audit_fixes():
+    """Found in the chargers' own code (28 November)."""
+    wb = ["number.wb_maximum_charging_current", "switch.wb_pause_resume"]
+    calls = adapters.charger_calls("charge", wb, "wallbox", 10, chosen="switch.wb_pause_resume")
+    sw = [c for c in calls if c["domain"] == "switch"]
+    assert sw == [{"domain": "switch", "service": "turn_on", "data": {"entity_id": "switch.wb_pause_resume"}}]  # once, and on
+    hv = ["select.hv_charge_mode", "select.hv_schedule_session_1_charge_mode", "number.hv_max_current", "select.hv_activation_mode"]
+    charge = adapters.charger_calls("charge", hv, "hypervolt_charger", 16)
+    assert charge[0]["data"]["entity_id"] == "select.hv_charge_mode"
+    stop = adapters.charger_calls("stop", hv, "hypervolt_charger", 16)
+    assert stop[0]["data"]["option"].startswith("re:^schedule")
+    pb = ["switch.peblar_solar_charging_custom_always_charge", "switch.peblar_charge", "number.peblar_charge_current_limit"]
+    calls = adapters.charger_calls("charge", pb, "peblar", 12)
+    assert [c["data"]["entity_id"] for c in calls] == ["number.peblar_charge_current_limit", "switch.peblar_charge"]
+    goe = ["number.goe_lot_amp", "number.goe_amp", "select.goe_frc"]
+    assert adapters.charger_calls("charge", goe, "goecharger_api2", 10)[0]["data"]["entity_id"] == "number.goe_amp"
+
+
+def test_solax_hold_falls_back_without_the_discharge_floor():
+    from types import SimpleNamespace
+
+    from energy_pilot import control as C
+
+    c = C.Controller.__new__(C.Controller)
+    c.ov = SimpleNamespace(settings={"inverter_profile": "solax_modbus"})
+    c.platforms = {"battery": "solax_modbus", "car": None}
+    c.entities = {"battery": ["select.solax_charger_use_mode", "select.solax_manual_mode_select"], "car": []}
+    assert c.profile_steps()["hold"] == adapters.PROFILES["solax_modbus"]["hold_without"][1]
+    c.entities["battery"].append("number.solax_selfuse_discharge_min_soc")
+    assert c.profile_steps()["hold"] == adapters.PROFILES["solax_modbus"]["hold"]
+
+
+def test_a_hold_rewrites_its_floor_only_in_steps():
+    from energy_pilot.control import steady
+
+    prev = {"intent": "hold", "ctx": {"soc": 62}}
+    assert steady(prev, {"intent": "hold", "ctx": {"soc": 64}}, True)["ctx"]["soc"] == 62  # the sun added 2 %: not rewritten
+    assert steady(prev, {"intent": "hold", "ctx": {"soc": 66}}, True)["ctx"]["soc"] == 66
+    assert steady(prev, {"intent": "normal", "ctx": {"soc": 63}}, True)["ctx"]["soc"] == 63
+    assert steady(prev, {"intent": "hold", "ctx": {"soc": 63}})["ctx"]["soc"] == 63  # other profiles: as before
+    assert adapters.PROFILES["solax_modbus"]["eeprom_floor"]

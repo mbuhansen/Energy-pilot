@@ -8,6 +8,7 @@ import hmac
 import logging
 import os
 import secrets
+import time
 
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from . import safefile
 from . import adapters
 from .overview import Overview
 from .runner import CONTROL, OFF, SHADOW, Runner
@@ -81,7 +83,7 @@ def panel_password(data_dir: Path) -> str | None:
     if not pw:
         pw = secrets.token_urlsafe(12)
         try:
-            f.write_text(pw)
+            safefile.write(f, pw)
         except OSError:
             pass
     logging.getLogger(__name__).warning("Panel password (any user name; set EP_PASSWORD to choose your own): %s", pw)
@@ -325,10 +327,23 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
             from .carlist import new_id
 
             body["cars"] = [{**c, "id": c.get("id") or new_id()} for c in body["cars"] if isinstance(c, dict)]
+        c = overview.controller
+        if c and "battery_control_device" in body and (overview.settings.get("hand_back_due") or {}).get("battery"):
+            # an earlier hand-back isn't confirmed yet: its retry must never meet the new inverter's map
+            return web.json_response({"error": "hand_back_pending"}, status=409)
+        if c and "battery_control_device" in body and body["battery_control_device"] != overview.settings.get("battery_control_device") \
+                and c.mode("battery") == "control":
+            # Another inverter chosen while controlling: the one controlled now is let go first (normal, the owner's
+            # settings back), then shadow - control is turned on again for the new one by the owner
+            await c.hand_back("battery")
+            if (overview.settings.get("hand_back_due") or {}).get("battery"):
+                # not let go yet: the choice waits, so the retry never writes the old inverter with the new one's map
+                return web.json_response({"error": "hand_back_pending"}, status=409)
+            c.set_mode("battery", "shadow")
         ua = req.headers.get("User-Agent") or ""
         overview.save(body, "home_assistant" if "HomeAssistant" in ua or "aiohttp" in ua.lower() else "app")
         if overview.controller and ("ev_switch" in body or "chargers" in body or "things" in body or "things_dismissed" in body
-                                    or "roles" in body):
+                                    or "roles" in body or "battery_control_device" in body):
             try:
                 await overview.controller.discover()  # the chosen switch - or a charger picked by its sensors - is used at once
             except Exception:  # noqa: BLE001
@@ -614,8 +629,10 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
                       "name": a.get("friendly_name")}
         return web.json_response(out)
 
-    async def control_status(_req: web.Request) -> web.Response:
+    async def control_status(req: web.Request) -> web.Response:
         c = overview.controller
+        if c and req.headers.get("X-EP-Guard"):
+            c.guard_seen = time.time()  # the integration keeps the way back and sends it, should Energy Pilot stop
         return web.json_response(c.status() if c else {})
 
     async def control_mode(req: web.Request) -> web.Response:
@@ -630,6 +647,52 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
             overview.save({"trial": None})  # chosen by hand: the trial's own end no longer applies
         await c.tick()
         return web.json_response(c.status())
+
+    async def charge_to(req: web.Request) -> web.Response:
+        """"Charge the battery to X % by HH:MM" (and a date) - from an automation, e.g. before a planned power cut.
+        Energy Pilot keeps control and fills it in the cheapest hours before then, once. {"clear": true} drops them."""
+        from datetime import UTC, date as _date, time as _time, timedelta as _td
+
+        from .engine import add_once, once_targets
+
+        body = await req.json() if req.can_read_body else {}
+        tz = ZoneInfo(runner.ha.config.get("time_zone") or "UTC")
+        now = datetime.now(tz)
+        if body.get("clear"):
+            overview.save({"battery_once": []})
+        elif body.get("remove"):  # one of them, by its time (the panel's ✕) - the rest as they are now
+            overview.save({"battery_once": [x for x in overview.settings.get("battery_once") or [] if x.get("at") != body["remove"]]})
+        else:
+            try:
+                soc = float(body["soc"])
+                hh, mm, *ss = (int(x) for x in str(body["time"]).split(":")[:3])
+                day = _date.fromisoformat(str(body["date"])[:10]) if body.get("date") else now.date()
+                at = datetime.combine(day, _time(hh, mm, ss[0] if ss else 0), tz)
+            except (KeyError, TypeError, ValueError):
+                return web.json_response({"error": "soc, time (HH:MM) and maybe date (YYYY-MM-DD)"}, status=400)
+            # (compared as moments: the same zone on both sides compares the clock, which repeats when it goes back)
+            if not body.get("date") and at.timestamp() <= now.timestamp():
+                if at.replace(fold=1).timestamp() > now.timestamp():
+                    at = at.replace(fold=1)  # the clock going back: the second 02:30 is still to come
+                else:
+                    at = datetime.combine(day + _td(days=1), at.time(), tz)  # no date: the next time it is that time
+            at = at.astimezone(UTC).astimezone(tz)  # a time the clock skips (spring forward) becomes the real one after
+            if not 5 <= soc <= 100 or not now.timestamp() < at.timestamp() <= (now + _td(days=14)).timestamp():
+                return web.json_response({"error": "soc 5-100, a time within the next 14 days"}, status=400)
+            overview.save({"battery_once": add_once(overview.settings.get("battery_once"), soc, at, now)})
+        if overview.engine:
+            try:
+                overview.engine.run()
+            except Exception:  # noqa: BLE001 - the next round plans it
+                pass
+        s, out = overview.settings, {"ok": True, "targets": [{"at": a.isoformat(), "soc": v} for a, v in once_targets(overview.settings, now)]}
+        try:
+            grid_ok = overview.engine.settings().grid_charge if overview.engine else True
+        except Exception:  # noqa: BLE001
+            grid_ok = s.get("grid_charge") is not False
+        if not grid_ok:
+            out["warning"] = "Charging from the grid is off in Energy Pilot: only the sun can fill the battery"
+        return web.json_response(out)
 
     async def trial_post(req: web.Request) -> web.Response:
         """"Try control for 24 hours" / "Not now" / "Keep controlling" / "Stop" / "OK" (trial.py)."""
@@ -711,6 +774,72 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
         if not cu.testing:
             asyncio.create_task(cu.test())
         return web.json_response({"ok": True})
+
+    async def ask_get(_req: web.Request) -> web.Response:
+        """Whether the "Ask" box is shown: only with an AI set up in Home Assistant (ask.py)."""
+        from . import ask
+
+        ai = ask.agent(runner.ha.states)
+        return web.json_response({"available": bool(ai), "by": ai[1] if ai else None})
+
+    async def ask_post(req: web.Request) -> web.Response:
+        """A question in your own words, answered by Home Assistant's own AI from what Energy Pilot knows now."""
+        from datetime import datetime as _dt
+        from zoneinfo import ZoneInfo as _Z
+
+        from . import ask
+
+        body = await req.json() if req.can_read_body else {}
+        q = str(body.get("text") or "").strip()
+        if not q:
+            return web.json_response({"error": "empty"}, status=400)
+        lg = str(body.get("lang") or "en")[:2]
+        now = _dt.now(_Z(runner.ha.config.get("time_zone") or "UTC"))
+        view = overview.snapshot(lg)
+        view["currency"] = runner.ha.config.get("currency") or ""
+        try:
+            view["ledger"] = overview.engine.ledger.summary(now) if overview.engine else {}
+        except Exception:  # noqa: BLE001
+            view["ledger"] = {}
+        try:
+            res = await ask.answer(runner.ha, q, view, now, lg)
+        except Exception as err:  # noqa: BLE001 - the AI busy or offline: said so
+            return web.json_response({"error": "ai_failed", "detail": str(err)[:200]}, status=502)
+        return web.json_response(res, status=200 if "answer" in res else 503)
+
+    async def share_profile(req: web.Request) -> web.Response:
+        """"Share it": an own profile that passed the self-test goes to the developer as a ready piece of code
+        (profileshare.py) - the same way as a report, and only when the user presses it."""
+        import aiohttp
+
+        from . import profileshare
+
+        t = getattr(overview, "selftest", None)
+        st = t.status() if t else {}
+        if not st.get("share") or not REPORT_URL:
+            return web.json_response({"error": "not_ready"}, status=400)
+        body = await req.json() if req.can_read_body else {}
+        c = overview.controller
+        custom = overview.settings.get("custom_profile") or {}
+        model = str(getattr(c, "model", "") or "") or None
+        platform = (getattr(c, "platforms", {}) or {}).get("battery")
+        # Only the profile as patterns, the model and the test's own results - no diagnosis, no names, no install id
+        diag = {"version": overview.snapshot("en").get("version") or "", "settings": {},
+                "ha": {"country": runner.ha.config.get("country")}}
+        test = {"results": [{k: r.get(k) for k in ("part", "step", "result")} for r in st.get("results") or []]}
+        payload = {"note": profileshare.note(custom, model, platform, str(body.get("lang") or "")[:5], test["results"]),
+                   "test": test, "diagnostics": diag, "images": [], "profile": "custom", "lang": str(body.get("lang") or "")[:5]}
+        try:
+            async with aiohttp.ClientSession() as s:
+                async with s.post(REPORT_URL, json=payload, headers={"x-ep-client": "energy-pilot"},
+                                  timeout=aiohttp.ClientTimeout(total=60)) as r:
+                    res = await r.json(content_type=None)
+                    if r.status != 200:
+                        return web.json_response({"error": res.get("error") or f"http_{r.status}"}, status=502)
+        except Exception as err:  # noqa: BLE001
+            return web.json_response({"error": "unreachable", "detail": str(err)[:200]}, status=502)
+        overview.save({"profile_shared": profileshare.signature(custom)})
+        return web.json_response({"ok": True, "id": res.get("id")})
 
     async def report(req: web.Request) -> web.Response:
         """'Send to the developer': the test result and the diagnostics go to the report receiver (report-worker/),
@@ -800,6 +929,9 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
         return web.json_response({**res, "replies": tel.visible()}, status=200 if res.get("ok") else 502)
 
     app.router.add_post("/api/report", report)
+    app.router.add_post("/api/share_profile", share_profile)
+    app.router.add_get("/api/ask", ask_get)
+    app.router.add_post("/api/ask", ask_post)
     app.router.add_post("/api/curtail_test", curtail_test)
     app.router.add_get("/api/replies", replies_get)
     app.router.add_post("/api/replies", replies_post)
@@ -810,6 +942,7 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
     app.router.add_get("/api/control", control_status)
     app.router.add_get("/api/entity_info", entity_info)
     app.router.add_post("/api/control", control_mode)
+    app.router.add_post("/api/charge_to", charge_to)
     app.router.add_post("/api/control/release", control_release)
     app.router.add_post("/api/trial", trial_post)
     app.router.add_post("/api/ev", ev)

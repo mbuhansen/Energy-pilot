@@ -6,8 +6,11 @@ known name, otherwise a guess from device class and words. A part that isn't fou
 
 from __future__ import annotations
 
+from . import safefile
+
 from datetime import datetime, timedelta
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -17,6 +20,9 @@ from zoneinfo import ZoneInfo
 GRID_SELL_PLUS = {"goodwe"}  # integrations whose grid power is plus when selling
 # Where a price can live: a sensor, a helper, Octopus' rate events - never an update, a button or a switch.
 PRICE_DOMAINS = ("sensor", "input_number", "number", "event")
+# The meters the battery is steered by: a chosen one that is gone isn't replaced by a guess while Energy Pilot controls.
+GUARDED_ROLES = ("battery_soc", "battery_power", "grid_power", "house_power", "pv_power")
+
 ROLES: dict[str, dict[str, Any]] = {
     "pv_power": {"known": ["sensor.growatt_sph_pv_power"], "class": "power", "words": ["pv_power", "solar_power", "sol_effekt", "pv"]},
     # Other power made on the spot that can't be switched (a small wind turbine, water): in the flow and the balance,
@@ -49,13 +55,13 @@ ROLES: dict[str, dict[str, Any]] = {
 }
 
 NOTES = {  # a short line under "Right now" when something automatic changes the plan
-    "da": {"away": "Ingen hjemme – planen regner med lavt forbrug, til nogen kommer hjem", "cold": "Batteriet er koldt og lader langsommere – planen tager højde for det", "power_down": "Octopus-session meldt til – batteriet gemmer strøm til den", "power_up": "Gratis strøm fra Octopus – batteriet og bilen lader i den tid"},
-    "en": {"away": "Nobody home – the plan counts on low use until someone is back", "cold": "The battery is cold and charges slower – the plan allows for it", "power_down": "Octopus session joined – the battery keeps power for it", "power_up": "Free power from Octopus – the battery and the car charge in that time"},
-    "de": {"away": "Niemand zu Hause – der Plan rechnet mit wenig Verbrauch, bis jemand zurück ist", "cold": "Die Batterie ist kalt und lädt langsamer – der Plan berücksichtigt das", "power_down": "Octopus-Session angemeldet – die Batterie hält Strom dafür bereit", "power_up": "Kostenloser Strom von Octopus – Batterie und Auto laden in der Zeit"},
-    "fr": {"away": "Personne à la maison – le plan compte sur une faible consommation jusqu'au retour", "cold": "La batterie est froide et charge plus lentement – le plan en tient compte", "power_down": "Session Octopus rejointe – la batterie garde de l\'énergie pour elle", "power_up": "Électricité gratuite d\'Octopus – la batterie et la voiture chargent pendant ce temps"},
-    "nl": {"away": "Niemand thuis – het plan rekent op weinig verbruik tot er iemand terug is", "cold": "De batterij is koud en laadt langzamer – het plan houdt er rekening mee", "power_down": "Octopus-sessie aangemeld – de batterij houdt stroom ervoor vast", "power_up": "Gratis stroom van Octopus – de batterij en de auto laden in die tijd"},
-    "sv": {"away": "Ingen hemma – planen räknar med låg förbrukning tills någon är tillbaka", "cold": "Batteriet är kallt och laddar långsammare – planen tar hänsyn till det", "power_down": "Octopus-session anmäld – batteriet sparar el till den", "power_up": "Gratis el från Octopus – batteriet och bilen laddar under den tiden"},
-    "nb": {"away": "Ingen hjemme – planen regner med lavt forbruk til noen er tilbake", "cold": "Batteriet er kaldt og lader saktere – planen tar hensyn til det", "power_down": "Octopus-økt påmeldt – batteriet sparer strøm til den", "power_up": "Gratis strøm fra Octopus – batteriet og bilen lader i den tiden"},
+    "da": {"away": "Ingen hjemme – planen regner med lavt forbrug, til nogen kommer hjem", "cold": "Batteriet er koldt og lader langsommere – planen tager højde for det", "power_down": "Octopus-session meldt til – batteriet gemmer strøm til den", "axle": "Axle-event: batteriet fyldes inden, og Axle styrer det under eventet", "axle_import": "Axle-event: strømmen er gratis i den tid, og batteriet lader", "power_up": "Gratis strøm fra Octopus – batteriet og bilen lader i den tid"},
+    "en": {"away": "Nobody home – the plan counts on low use until someone is back", "cold": "The battery is cold and charges slower – the plan allows for it", "power_down": "Octopus session joined – the battery keeps power for it", "axle": "Axle grid event – the battery is full for it, and Axle runs it during the event", "axle_import": "Axle import event – power is free in that time, and the battery charges", "power_up": "Free power from Octopus – the battery and the car charge in that time"},
+    "de": {"away": "Niemand zu Hause – der Plan rechnet mit wenig Verbrauch, bis jemand zurück ist", "cold": "Die Batterie ist kalt und lädt langsamer – der Plan berücksichtigt das", "power_down": "Octopus-Session angemeldet – die Batterie hält Strom dafür bereit", "axle": "Axle-Netzereignis – die Batterie ist voll dafür, und Axle steuert sie währenddessen", "axle_import": "Axle-Bezugsereignis – Strom ist in der Zeit kostenlos, die Batterie lädt", "power_up": "Kostenloser Strom von Octopus – Batterie und Auto laden in der Zeit"},
+    "fr": {"away": "Personne à la maison – le plan compte sur une faible consommation jusqu'au retour", "cold": "La batterie est froide et charge plus lentement – le plan en tient compte", "power_down": "Session Octopus rejointe – la batterie garde de l\'énergie pour elle", "axle": "Événement réseau Axle – la batterie est pleine pour lui, et Axle la pilote pendant ce temps", "axle_import": "Événement Axle de consommation – l\'électricité est gratuite pendant ce temps, la batterie charge", "power_up": "Électricité gratuite d\'Octopus – la batterie et la voiture chargent pendant ce temps"},
+    "nl": {"away": "Niemand thuis – het plan rekent op weinig verbruik tot er iemand terug is", "cold": "De batterij is koud en laadt langzamer – het plan houdt er rekening mee", "power_down": "Octopus-sessie aangemeld – de batterij houdt stroom ervoor vast", "axle": "Axle-netevent – de batterij is er vol voor, en Axle stuurt hem tijdens het event", "axle_import": "Axle-afname-event – stroom is in die tijd gratis, de batterij laadt", "power_up": "Gratis stroom van Octopus – de batterij en de auto laden in die tijd"},
+    "sv": {"away": "Ingen hemma – planen räknar med låg förbrukning tills någon är tillbaka", "cold": "Batteriet är kallt och laddar långsammare – planen tar hänsyn till det", "power_down": "Octopus-session anmäld – batteriet sparar el till den", "axle": "Axle-nätevent – batteriet är fullt till det, och Axle styr det under eventet", "axle_import": "Axle-importevent – elen är gratis under den tiden, och batteriet laddar", "power_up": "Gratis el från Octopus – batteriet och bilen laddar under den tiden"},
+    "nb": {"away": "Ingen hjemme – planen regner med lavt forbruk til noen er tilbake", "cold": "Batteriet er kaldt og lader saktere – planen tar hensyn til det", "power_down": "Octopus-økt påmeldt – batteriet sparer strøm til den", "axle": "Axle-nettevent – batteriet er fullt til det, og Axle styrer det under eventet", "axle_import": "Axle-importevent – strømmen er gratis i den tiden, og batteriet lader", "power_up": "Gratis strøm fra Octopus – batteriet og bilen lader i den tiden"},
 }
 
 DECISIONS = {
@@ -129,9 +135,10 @@ def _num(state: dict | None) -> float | None:
     if not state:
         return None
     try:
-        return float(state.get("state"))
+        v = float(state.get("state"))
     except (TypeError, ValueError):
         return None
+    return v if math.isfinite(v) else None  # "nan"/"inf" (a template or MQTT sensor) isn't a reading
 
 
 def _watts(state: dict | None) -> float | None:
@@ -169,7 +176,7 @@ class Overview:
 
     def _load(self) -> dict[str, Any]:
         try:
-            return json.loads(self.file.read_text())
+            return safefile.read_json(self.file)  # a broken file: the copy from before, never a fresh start
         except (OSError, ValueError):
             return {"roles": {}, "battery_kwh": None, "import_limit_kw": 10}
 
@@ -187,7 +194,7 @@ class Overview:
                 self.settings.setdefault("roles", {}).update({k: v for k, v in value.items() if k in ROLES})
             elif key in ("battery_kwh", "import_limit_kw", "fuse_a", "language", "setup_done", "style", "price_area", "tariff", "markup", "price_source", "tou", "vat", "battery_min_soc", "grid_charge",
                          "sell", "sell_price", "sell_fee", "solar_value", "ev_in_house", "battery_sign", "grid_sign", "grid_noise", "ev_follow_sun", "ev_fuse_guard",
-                         "battery_export", "battery_no_export_cheap", "scene_fx", "battery_wear", "battery_care", "battery_type", "battery_price", "fuse_ok", "own_history", "things", "things_dismissed", "power_tariff_price", "power_tariff_kind", "power_tariff_hours", "battery_grid_max", "battery_soft_min", "export_limit_kw", "agile_region", "restore_values",
+                         "battery_export", "battery_no_export_cheap", "scene_fx", "battery_wear", "battery_care", "battery_type", "battery_price", "fuse_ok", "own_history", "things", "things_dismissed", "power_tariff_price", "power_tariff_kind", "power_tariff_hours", "battery_grid_max", "battery_soft_min", "export_limit_kw", "agile_region", "restore_values", "hand_back_due", "owner_settings", "owner_pending", "battery_control_device",
                          "offgrid", "reserve_soc", "emergency_soc", "gen_stop_soc", "gen_charge_kw", "gen_min_run_h",
                          "quiet_gen_from", "quiet_gen_to", "battery_charge_kw", "battery_discharge_kw", "ev_mode", "charger_kw", "ev_need_kwh",
                          "quiet_from", "quiet_to", "quiet_battery", "quiet_car",
@@ -209,11 +216,11 @@ class Overview:
                          # the session meter at plug-in (async_plug_marks)
                          "plug_marks", "sell_sun",
                          # which savings the card shows (battery / sun and battery)
-                         "saved_view", "report_notes",
+                         "saved_view", "report_notes", "home_cards",
                          # "No thanks" on the automatic-updates card (autoupdate.py)
-                         "autoupdate_no", "night_update", "night_update_seen", "trial", "trial_done", "trial_done_seen", "ready_no"):
+                         "battery_once", "reg_single", "profile_shared", "autoupdate_no", "night_update", "night_update_seen", "trial", "trial_done", "trial_done_seen", "ready_no"):
                 self.settings[key] = value
-        self.file.write_text(json.dumps(self.settings, indent=2))
+        safefile.write_json(self.file, self.settings, backup=True, indent=2)
 
     # ---------- finding the parts ----------
 
@@ -475,6 +482,35 @@ class Overview:
             chosen = None  # a phone's battery is never the house battery (one was picked, and nothing was controlled)
         if chosen and chosen in states and not (name in ("price", "sell_price") and chosen.split(".")[0] not in PRICE_DOMAINS):
             return chosen  # (a price is never an update, a button or a switch - such a pick is passed over)
+        if name in GUARDED_ROLES and self._gone(name) and self._controlling():
+            # The user's own sensor is gone (renamed, removed): while Energy Pilot steers the battery it doesn't guess
+            # another meter - the battery runs as normal until the sensor is back or chosen again (control._guard).
+            return None
+        return self.role_found(name)
+
+    def _gone(self, name: str) -> list[str]:
+        """The sensor(s) the user chose for this role when none of them is in Home Assistant any more ([] otherwise)."""
+        chosen = (self.settings.get("roles") or {}).get(name)
+        ids = [e for e in (chosen if isinstance(chosen, list) else [chosen]) if isinstance(e, str) and e]
+        return ids if ids and not any(e in self.ha.states for e in ids) else []
+
+    def gone_roles(self) -> dict[str, list[str]]:
+        """The battery's own sensors the user chose that are gone from Home Assistant: role -> the chosen ids."""
+        return {n: g for n in GUARDED_ROLES if (g := self._gone(n))}
+
+    def _controlling(self) -> bool:
+        """Does Energy Pilot steer a battery now (not shadow)?"""
+        ctl = getattr(self, "controller", None)
+        if ctl is None:
+            return False
+        try:
+            return any(ctl.mode(p) == "control" for p in ["battery", *ctl.bat_parts()])
+        except Exception:  # noqa: BLE001 - unknown: as in shadow
+            return False
+
+    def role_found(self, name: str) -> str | None:
+        """The sensor Energy Pilot finds by itself for a role (a known one, or detected)."""
+        states = self.ha.states
         spec = ROLES[name]
         for e in spec["known"]:
             if e in states and states[e].get("state") not in ("unavailable", "unknown", None):
@@ -625,13 +661,14 @@ class Overview:
         # Positive battery = charging (Growatt reports discharge as negative). Grid: positive = buying.
         if house is not None and ev and self.engine and self.engine.ev_in_house():
             house = max(0.0, house - ev)  # the car is in the house's sensor: it is shown (and planned) on its own
+        measured_grid = grid is not None  # from a meter, not worked out from the others below
         if grid is None and None not in (pv, house):
             grid = (house or 0) + (ev or 0) + (batt or 0) - (pv or 0)
         if house is None and None not in (pv, grid):
             house = max(0.0, (pv or 0) + (grid or 0) - (batt or 0) - (ev or 0))  # what's left is the house
         return {
             "pv": pv, "sun": sun, "other": other, "house": house, "battery": batt, "soc": soc, "grid": grid, "ev": ev, "plug": plug,
-            "batteries": packs, "cars": cars,
+            "batteries": packs, "cars": cars, "grid_measured": measured_grid,
             "has": {"pv": pv is not None, "battery": soc is not None or batt is not None, "grid": grid is not None,
                     "ev": r["ev_power"] is not None or r["ev_plug"] is not None},
         }
@@ -940,7 +977,9 @@ class Overview:
                           key=lambda h: h["price"])[:3]
         return {"now": now.isoformat(), "hours": rows,
                 "price_min": min(prices) if prices else None, "price_max": max(prices) if prices else None,
-                "cheapest": sorted(h["t"] for h in cheapest)}
+                "cheapest": sorted(h["t"] for h in cheapest),
+                # the one cheapest coming hour (the earliest when two cost the same) - not just the first of the three
+                "cheapest_one": cheapest[0]["t"] if cheapest else None}
 
     def _ready_hm(self, value: Any) -> Any:
         """A "ready at" sensor as the local "HH:MM" the page shows: evcc's plan time is a whole timestamp in UTC
@@ -967,7 +1006,7 @@ class Overview:
         # Without helpers of its own, the car's buttons are Energy Pilot's (its settings); with a list of cars, the
         # ready time and "at most" are the car's in the charger.
         return {"manual": val("ev_manual") == "on" if r["ev_manual"] else bool(self.settings.get("ev_now")),
-                "ready": (car.get("ready") or "") if car else self._ready_hm(val("ev_ready")) if r["ev_ready"] else self.settings.get("ev_ready"),
+                "ready": (car.get("ready") or "") if car else self._ready_hm(val("ev_ready")) if r["ev_ready"] else (self.settings.get("ev_ready") or ""),
                 "cap": (car.get("need_kwh") or 20) if car else _num(st.get(r["ev_cap"])) if r["ev_cap"] else self.settings.get("ev_need_kwh"),
                 "car": carlist.view(self.settings, "car"),
                 "cap_max": ((st.get(r["ev_cap"]) or {}).get("attributes") or {}).get("max") if r["ev_cap"] else None,

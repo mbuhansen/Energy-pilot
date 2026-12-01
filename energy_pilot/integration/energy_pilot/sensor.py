@@ -117,6 +117,10 @@ class Cheapest(PilotEntity, SensorEntity):
 
     @property
     def native_value(self):
+        # The cheapest of them (Energy Pilot 0.127+), not the first in time; an older Energy Pilot: the first
+        one = dt_util.parse_datetime(str((self.d.get("plan") or {}).get("cheapest_one") or ""))
+        if one and one.timestamp() + 3600 > dt_util.now().timestamp():
+            return one
         c = self._coming()
         return c[0] if c else None
 
@@ -135,8 +139,9 @@ class Energy(PilotEntity, SensorEntity):
     def __init__(self, p, key, get):
         super().__init__(p, key)
         self.get = get
-        if key == "house_today":
-            self._attr_state_class = SensorStateClass.TOTAL_INCREASING  # starts over at midnight
+        # (no state class for house_today: it is today's use so far plus the forecast for the rest of the day, so it
+        # can go down - as "total_increasing" Home Assistant took every dip for a new meter and its statistics counted
+        # 60-127 kWh a day)
 
     @property
     def native_value(self):

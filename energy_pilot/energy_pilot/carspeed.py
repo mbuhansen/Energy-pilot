@@ -2,7 +2,9 @@
 
 - Follow the sun (setting, on by default with solar): the current follows what the sun has left over after the house
   and the house battery's charging, from 6 A up to the charger's setting. With a clear surplus the car also charges
-  outside the planned hours, so little is sold cheaply. A small margin keeps it from switching on and off.
+  outside the planned hours, so little is sold cheaply. A small margin keeps it from switching on and off;
+  below its lowest step for more than 5 minutes it stops (control.py) - a cloud is bridged, a sunset isn't. The
+  house battery's sun share is what it really takes (battfull.py), so a full battery doesn't keep the car waiting.
 - Planned hours without much sun (cheap night hours, or charging now): full speed. In "Sun" mode the planned
   (sunny) hours charge only on the surplus actually there - a cloud never makes it buy from the grid. "Charge now"
   still charges at full speed.
@@ -36,10 +38,14 @@ def decide(flow: dict[str, Any], s: dict[str, Any], planned: bool, manual: bool,
     if not plug or (need_kwh <= 0 and not manual):
         return {"charge": False, "current": max_a, "sun": False, "why": "no_need" if plug else "not_plugged", "phases": None}
     pv, house = flow.get("pv"), flow.get("house")
-    batt_in = max(0.0, flow.get("battery") or 0.0)  # the house battery charging takes the sun first
+    # The house battery charging takes the sun first - unless the style is "Car first": then what goes into the battery
+    # is the car's to take (the inverter gives the battery less as the car starts), so a battery soaking up the whole
+    # surplus no longer keeps the car waiting until it's full.
+    car_first = s.get("style") == "car_first"
+    batt_in = 0.0 if car_first else max(0.0, flow.get("battery") or 0.0)
     follow = s.get("ev_follow_sun", True) and pv is not None and house is not None
     surplus = (pv - house - batt_in) if follow else 0.0
-    sun_first = s.get("batt_sun_w") and pv is not None and house is not None
+    sun_first = s.get("batt_sun_w") and pv is not None and house is not None and not car_first
     if follow and sun_first:
         # The house battery may not charge from the grid: the sun fills it first, the car gets what is left.
         surplus = pv - house - max(batt_in, float(s["batt_sun_w"]))
@@ -103,4 +109,8 @@ def decide(flow: dict[str, Any], s: dict[str, Any], planned: bool, manual: bool,
         fit = int((float(peak) * 1000 - others) // per_a)
         if fit < amps and lo < max_a:
             amps, why = max(lo, fit), why + "+peak"
-    return {"charge": charge, "current": amps, "sun": sun, "why": why, "phases": phases if switch else None}
+    # "sun" only when it really charges on the sun (not "charge now"); "short": the sun is under its lowest step -
+    # bridged by the margin for a while (a cloud), then stopped (control.py).
+    on_sun = why.startswith("sun")
+    return {"charge": charge, "current": amps, "sun": on_sun, "short": on_sun and surplus < min_w, "why": why,
+            "phases": phases if switch else None}

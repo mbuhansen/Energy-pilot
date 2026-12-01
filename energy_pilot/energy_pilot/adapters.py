@@ -134,14 +134,14 @@ PROFILES: dict[str, dict[str, Any]] = {
     "sunsynk": {
         "name": "Deye / Sunsynk (Sunsynk add-on)",
         "match": r"prog\d_(capacity|charge)(_option)?$|set_soc_timezone\d$",
-        "normal": [(r"switch\..*use_timer$", "on", None), (r"switch\..*grid_charge_enabled$", "grid", None)]
+        "normal": [(r"switch\..*(use_timer|prog_time_of_use_enabled)$", "on", None), (r"switch\..*grid_charge_enabled$", "grid", None)]
         + [(rf"number\..*(prog{n}_capacity|set_soc_timezone{n})$", "number", "{min_soc}") for n in range(1, 7)]
         + [(rf"select\..*prog{n}_charge(_option)?$", "select", "re:^no grid") for n in range(1, 7)],
         # 1 % above the level now, as Solarman: a single-phase Deye discharges until it is below the programme's level
-        "hold": [(r"switch\..*use_timer$", "on", None), (r"switch\..*grid_charge_enabled$", "grid", None)]
+        "hold": [(r"switch\..*(use_timer|prog_time_of_use_enabled)$", "on", None), (r"switch\..*grid_charge_enabled$", "grid", None)]
         + [(rf"number\..*(prog{n}_capacity|set_soc_timezone{n})$", "number", "{hold_soc}") for n in range(1, 7)]
         + [(rf"select\..*prog{n}_charge(_option)?$", "select", "re:^no grid") for n in range(1, 7)],
-        "charge": [(r"switch\..*use_timer$", "on", None), (r"switch\..*grid_charge_enabled$", "grid", None)]
+        "charge": [(r"switch\..*(use_timer|prog_time_of_use_enabled)$", "on", None), (r"switch\..*grid_charge_enabled$", "grid", None)]
         + [(rf"number\..*(prog{n}_capacity|set_soc_timezone{n})$", "number", "{target}") for n in range(1, 7)]
         + [(rf"select\..*prog{n}_charge(_option)?$", "select", "re:^allow grid") for n in range(1, 7)],
     },
@@ -154,7 +154,7 @@ PROFILES: dict[str, dict[str, Any]] = {
         + [(rf"number\..*time_point_{n}_capacity$", "number", "{min_soc}") for n in range(1, 7)]
         + [(rf"switch\..*time_point_{n}_charge_enable$", "off", None) for n in range(1, 7)],
         "hold": [(r"switch\..*time_of_use$", "on", None), (r"switch\..*grid_charge$", "grid", None)]
-        + [(rf"number\..*time_point_{n}_capacity$", "number", "{soc}") for n in range(1, 7)]
+        + [(rf"number\..*time_point_{n}_capacity$", "number", "{hold_soc}") for n in range(1, 7)]
         + [(rf"switch\..*time_point_{n}_charge_enable$", "off", None) for n in range(1, 7)],
         "charge": [(r"switch\..*time_of_use$", "on", None), (r"switch\..*grid_charge$", "grid", None)]
         + [(rf"number\..*time_point_{n}_capacity$", "number", "{target}") for n in range(1, 7)]
@@ -180,21 +180,60 @@ PROFILES: dict[str, dict[str, Any]] = {
         "match": r"sofar|storage_control_mode",
         "models": r"sofar|\bHYD\b|\bESI\b",
         "normal": [(r"select\..*storage_control_mode$", "select", "Self Use")],
+        # The powers, the mode, the powers again: an ESI takes the powers only once it is in Passive (davidrapan/
+        # ha-solarman #1229), and the others never run on old powers in Passive for a moment
         "hold": [(r"number\..*passive_minimum_battery_power$", "number", "0"),
                  (r"number\..*passive_maximum_battery_power$", "number", "{max_charge_w}"),
-                 (r"select\..*storage_control_mode$", "select", "Passive")],
+                 (r"select\..*storage_control_mode$", "select", "Passive"),
+                 (r"number\..*passive_minimum_battery_power$", "number", "0"),
+                 (r"number\..*passive_maximum_battery_power$", "number", "{max_charge_w}")],
         "charge": [(r"number\..*passive_maximum_battery_power$", "number", "{power_w}"),
                    (r"number\..*passive_minimum_battery_power$", "number", "{power_w}"),
-                   (r"select\..*storage_control_mode$", "select", "Passive")],
+                   (r"select\..*storage_control_mode$", "select", "Passive"),
+                   (r"number\..*passive_maximum_battery_power$", "number", "{power_w}"),
+                   (r"number\..*passive_minimum_battery_power$", "number", "{power_w}")],
         # Selling from the battery (only when the user turns it on): checked in the integration's source.
         "export": [(r"number\..*passive_minimum_battery_power$", "number", "-{power_w}"),
                    (r"number\..*passive_maximum_battery_power$", "number", "-{power_w}"),
-                   (r"select\..*storage_control_mode$", "select", "Passive")],
+                   (r"select\..*storage_control_mode$", "select", "Passive"),
+                   (r"number\..*passive_minimum_battery_power$", "number", "-{power_w}"),
+                   (r"number\..*passive_maximum_battery_power$", "number", "-{power_w}")],
+    },
+
+
+    # Sofar HYD-ES / ME 3000-SP (= ZCS Azzurro 3000SP) through davidrapan/ha-solarman's sofar_hybrid: no passive power
+    # controls, only "Work Mode" (register 0x1200: Auto / Time of Use / Timed / Passive / Peak Shaving) and one timed
+    # charge and discharge window with its power (max 3000 W). A grid charge is a timed charge window over the plan's
+    # block (it ends by itself); hold is Timed with both windows parked at 0 W. Not yet tested on a real inverter - the
+    # self-test shows whether Timed with parked windows really stands still on this firmware. Should the inverter
+    # refuse the seven registers in one write, they are written one by one, the mode last (control._split).
+    "sofar_me": {
+        "name": "Sofar ME 3000-SP / HYD-ES / ZCS 3000SP (Solarman)",
+        "match": r"timed_charge_power|timed_discharge_power",
+        "models": r"sofar|zcs|azzurro|\bME ?3000|HYD.*ES",
+        # Normal is the inverter's own Auto: the timed windows Energy Pilot left are ignored there.
+        "normal": [(r"select\..*(?<!energy_pattern_)work_mode$", "select", "Auto")],
+        # A window not in use is parked: a minute far from now at 0 W. Start = end (00:00-00:00) is refused by the
+        # ME 3000-SP ("not an allowable value", #79) - and with it the whole write.
+        "hold": [(r"number\..*timed_charge_power$", "number", "0"),
+                 (r"number\..*timed_discharge_power$", "number", "0"),
+                 (r"time\..*timed_charge_start$", "time", "{park1_from}"), (r"time\..*timed_charge_end$", "time", "{park1_to}"),
+                 (r"time\..*timed_discharge_start$", "time", "{park2_from}"), (r"time\..*timed_discharge_end$", "time", "{park2_to}"),
+                 (r"select\..*(?<!energy_pattern_)work_mode$", "select", "Timed")],
+        # The windows first, then the powers, the mode last: an inverter already in Timed never charges at a new
+        # power in an old window, and no discharge window or power is left over from before.
+        "charge": [(r"number\..*timed_discharge_power$", "number", "0"),
+                   (r"time\..*timed_discharge_start$", "time", "{park2_from}"), (r"time\..*timed_discharge_end$", "time", "{park2_to}"),
+                   # the lease: within today, around now, and it runs out by itself
+                   (r"time\..*timed_charge_start$", "time", "{lease_from}"), (r"time\..*timed_charge_end$", "time", "{lease_to}"),
+                   (r"number\..*timed_charge_power$", "number", "{power_w}"),
+                   (r"select\..*(?<!energy_pattern_)work_mode$", "select", "Timed")],
     },
     # Sigenergy (TypQxQ/Sigenergy-Local-Modbus): Remote EMS on, then its control mode; limits in kW.
     "sigen": {
         "name": "Sigenergy (local Modbus)",
-        "optional": [r"number\..*ess_max_discharging_limit$", r"number\..*ess_max_charging_limit$"],
+        # The discharge limit is what holds (it is off by default in the integration: then the app says to turn it on)
+        "optional": [r"number\..*ess_max_charging_limit$"],
         "match": r"sigen",
         "source": "integration",
         "normal": [(r"number\..*ess_max_discharging_limit$", "number", "{max_power_kw}"), (r"number\..*ess_max_charging_limit$", "number", "{max_charge_kw}"),
@@ -218,16 +257,21 @@ PROFILES: dict[str, dict[str, Any]] = {
         "match": r"sofar|energy_storage_mode",
         "source": "integration",
         "normal": [(r"select\..*energy_storage_mode$", "select", "Self Use")],
-        "hold": [(r"number\..*passive_mode_battery_power_min$", "number", "0"),
-                 (r"number\..*passive_mode_battery_power_max$", "number", "{max_charge_w}"),
-                 (r"select\..*energy_storage_mode$", "select", "Passive Mode")],
-        "charge": [(r"number\..*passive_mode_battery_power_max$", "number", "{power_w}"),
-                   (r"number\..*passive_mode_battery_power_min$", "number", "{power_w}"),
-                   (r"select\..*energy_storage_mode$", "select", "Passive Mode")],
+        "hold": [(r"number\..*passive_(mode_battery_power_min|minimum_battery_power)$", "number", "0"),
+                 (r"number\..*passive_(mode_battery_power_max|maximum_battery_power)$", "number", "{max_charge_w}"),
+                 (r"number\..*passive_(mode|desired)_grid_power$", "number", "0"),
+                 (r"select\..*energy_storage_mode$", "select", "Passive Mode"), (r"button\..*passive_(mode_battery_charge_discharge|update_battery_charge_?discharge)$", "press", None)],
+        "charge": [(r"number\..*passive_(mode_battery_power_max|maximum_battery_power)$", "number", "{power_w}"),
+                   (r"number\..*passive_(mode_battery_power_min|minimum_battery_power)$", "number", "{power_w}"),
+                   (r"number\..*passive_(mode|desired)_grid_power$", "number", "0"),
+                 (r"select\..*energy_storage_mode$", "select", "Passive Mode"), (r"button\..*passive_(mode_battery_charge_discharge|update_battery_charge_?discharge)$", "press", None)],
         # Selling from the battery (only when the user turns it on): checked in the integration's source.
-        "export": [(r"number\..*passive_mode_battery_power_min$", "number", "-{power_w}"),
-                   (r"number\..*passive_mode_battery_power_max$", "number", "-{power_w}"),
-                   (r"select\..*energy_storage_mode$", "select", "Passive Mode")],
+        "export": [(r"number\..*passive_(mode_battery_power_min|minimum_battery_power)$", "number", "-{power_w}"),
+                   (r"number\..*passive_(mode_battery_power_max|maximum_battery_power)$", "number", "-{power_w}"),
+                   (r"number\..*passive_(mode|desired)_grid_power$", "number", "0"),
+                 (r"select\..*energy_storage_mode$", "select", "Passive Mode"), (r"button\..*passive_(mode_battery_charge_discharge|update_battery_charge_?discharge)$", "press", None)],
+        # The numbers are kept in SolaX Modbus until "Passive: Update Battery Charge/Discharge" sends them to 0x1187
+        "optional": [r"number\..*passive_(mode|desired)_grid_power$"],
     },
     # Tesla Powerwall (Teslemetry / Tesla Fleet): charging is done by raising the backup reserve with grid charging
     # allowed; hold keeps the reserve at today's level.
@@ -235,15 +279,18 @@ PROFILES: dict[str, dict[str, Any]] = {
         "name": "Tesla Powerwall (Teslemetry / Fleet)",
         "match": r"powerwall|backup_reserve",
         "source": "integration",
-        "normal": [(r"switch\..*(allow_charging_from_grid|grid_charging)$", "off", None), (r"number\..*backup_reserve$", "number", "{min_soc}"),
-                   (r"select\..*operation_mode$", "select", "self_consumption")],
+        "normal": [(r"switch\..*(allow_charging_from_grid|grid_charging)$", "off", None), (r"number\..*backup_reserve(_percent)?$", "number", "{min_soc}"),
+                   (r"select\..*(operation_mode|default_real_mode)$", "select", "self_consumption")],
         # Hold: the reserve at the level rounded down, and grid charging off - a Powerwall charges from the grid up to a
         # reserve above its level (Predbat, "How Predbat holds a Powerwall").
-        "hold": [(r"switch\..*(allow_charging_from_grid|grid_charging)$", "off", None), (r"number\..*backup_reserve$", "number", "{soc_floor}"),
-                 (r"select\..*operation_mode$", "select", "self_consumption")],
-        "charge": [(r"switch\..*(allow_charging_from_grid|grid_charging)$", "on", None), (r"number\..*backup_reserve$", "number", "{target}"),
-                   (r"select\..*operation_mode$", "select", "self_consumption")],
-        "optional": [r"select\..*operation_mode$"],
+        "hold": [(r"switch\..*(allow_charging_from_grid|grid_charging)$", "off", None), (r"number\..*backup_reserve(_percent)?$", "number", "{soc_floor}"),
+                 (r"select\..*(operation_mode|default_real_mode)$", "select", "self_consumption")],
+        "charge": [(r"switch\..*(allow_charging_from_grid|grid_charging)$", "on", None), (r"number\..*backup_reserve(_percent)?$", "number", "{target}"),
+                   (r"select\..*(operation_mode|default_real_mode)$", "select", "self_consumption")],
+        "optional": [r"select\..*(operation_mode|default_real_mode)$"],
+        # A Powerwall keeps its reserve and grid charging until told otherwise: the integration in Home Assistant puts
+        # it back to normal should Energy Pilot stop (control.fallback)
+        "guard": True,
     },
     # Enphase IQ Battery (Envoy, built-in integration): storage mode, reserve level and "Charge from grid".
     "enphase_envoy": {
@@ -257,6 +304,7 @@ PROFILES: dict[str, dict[str, Any]] = {
         "charge": [(r"switch\..*charge_from_grid$", "on", None), (r"number\..*reserve.*(level|soc)$", "number", "{target}"),
                    (r"select\..*storage_mode$", "select", "self_consumption")],
         "optional": [r"select\..*storage_mode$"],
+        "guard": True,  # (keeps "Charge from grid" and its reserve until told otherwise - as the Powerwall)
     },
     # Victron ESS (GX via Modbus). The grid setpoint is left alone, so the owner's own setting stays.
     "victron": {
@@ -295,23 +343,23 @@ PROFILES: dict[str, dict[str, Any]] = {
     # Dynamic ESS must be off, or two optimisers fight over the same settings.
     "victron_ha": {
         "name": "Victron (Home Assistant's Victron GX)",
-        "match": r"gx_device_ess",
+        "match": r"gx_device_ess|system_ess_batterylife_state",
         "models": r"victron|multiplus|quattro|cerbo|venus|gx device|\bgx\b",
         "anywhere": True,
         "reassert_s": 240,
-        "normal": [(r"select\..*gx_device_ess_mode$", "select", "optimized_no_battery_life"),
-                   (r"number\..*gx_device_ess_max_inverter_power_limit$", "number", "{max_power_w}"),
-                   (r"number\..*gx_device_ess_max_charge_power_limit$", "number", "{max_charge_w}")],
-        "hold": [(r"select\..*gx_device_ess_mode$", "select", "optimized_no_battery_life"),
-                 (r"number\..*gx_device_ess_max_inverter_power_limit$", "number", "0"),
-                 (r"number\..*gx_device_ess_max_charge_power_limit$", "number", "{max_charge_w}")],
-        "charge": [(r"number\..*gx_device_ess_max_charge_power_limit$", "number", "{power_w}"),
-                   (r"select\..*gx_device_ess_mode$", "select", "keep_batteries_charged")],
+        "normal": [(r"select\..*(gx_device_ess_mode|system_ess_batterylife_state)$", "select", "optimized_no_battery_life"),
+                   (r"number\..*(gx_device_ess_max_inverter_power_limit|system_ess_max_inverter_power_limit)$", "number", "{max_power_w}"),
+                   (r"number\..*(gx_device_ess_max_charge_power_limit|system_ess_max_charge_power)$", "number", "{max_charge_w}")],
+        "hold": [(r"select\..*(gx_device_ess_mode|system_ess_batterylife_state)$", "select", "optimized_no_battery_life"),
+                 (r"number\..*(gx_device_ess_max_inverter_power_limit|system_ess_max_inverter_power_limit)$", "number", "0"),
+                 (r"number\..*(gx_device_ess_max_charge_power_limit|system_ess_max_charge_power)$", "number", "{max_charge_w}")],
+        "charge": [(r"number\..*(gx_device_ess_max_charge_power_limit|system_ess_max_charge_power)$", "number", "{power_w}"),
+                   (r"select\..*(gx_device_ess_mode|system_ess_batterylife_state)$", "select", "keep_batteries_charged")],
         # Selling from the battery (only when the user turns it on): the grid setpoint below zero.
-        "export": [(r"select\..*gx_device_ess_mode$", "select", "optimized_no_battery_life"),
-                   (r"number\..*gx_device_ess_max_inverter_power_limit$", "number", "{max_power_w}"),
-                   (r"number\..*gx_device_ac_power_setpoint$", "number", "-{export_w}")],
-        "restore": [r"number\..*gx_device_ac_power_setpoint$"],
+        "export": [(r"select\..*(gx_device_ess_mode|system_ess_batterylife_state)$", "select", "optimized_no_battery_life"),
+                   (r"number\..*(gx_device_ess_max_inverter_power_limit|system_ess_max_inverter_power_limit)$", "number", "{max_power_w}"),
+                   (r"number\..*(gx_device_ac_power_setpoint|system_ac_power_set_point)$", "number", "-{export_w}")],
+        "restore": [r"number\..*(gx_device_ac_power_setpoint|system_ac_power_set_point)$"],
     },
     # Megarevo (R-series hybrid) through SolarAssistant's MQTT: the inverter's own "Work mode" - Self Consumption,
     # Peak Shift or Battery Priority (Megarevo's manual). SolarAssistant shows only the discharge slots of Peak Shift,
@@ -332,6 +380,7 @@ PROFILES: dict[str, dict[str, Any]] = {
     "ecoflow": {
         "name": "EcoFlow PowerStream",
         "match": r"powerstream|ecoflow",
+        "platform": "ecoflow_cloud",  # a PowerStream named "Balkon" has neither word in its entities
         "models": r"powerstream|ecoflow",
         "grid_charge": False,
         "normal": [(r"number\..*custom_load_power.*$", "number", "{house_w}"),
@@ -365,17 +414,17 @@ PROFILES: dict[str, dict[str, Any]] = {
         # A forcible charge only takes power from the grid when "Charge from grid" is on (its wiki; services.py writes
         # only the charge itself) - with little sun it got nothing (self-test). The grid charge cut-off and power can
         # block it too. All three are the owner's: remembered before, put back after (restore_charge).
-        "charge": [(r"switch\..*charge_from_grid$", "on", None),
-                   (r"number\..*grid_charge_cutoff_soc$", "number", "100"),
-                   (r"number\..*grid_charge_maximum_power$", "number", "{power_w}"),
+        "charge": [(r"switch\..*(charge_from_grid|storage_charge_from_grid_function)$", "on", None),
+                   (r"number\..*(grid_charge_cutoff_soc|storage_grid_charge_cutoff_state_of_charge)$", "number", "100"),
+                   (r"number\..*(grid_charge_maximum_power|storage_power_of_charge_from_grid)$", "number", "{power_w}"),
                    (r"number\..*maximum_discharging_power$", "number", "{max_power_w}"),
                    ("huawei_solar.forcible_charge_soc", "service", {"device_id": "{device_id}", "target_soc": "{target}", "power": "{power_w}"})],
-        "restore_charge": [r"switch\..*charge_from_grid$", r"number\..*grid_charge_cutoff_soc$", r"number\..*grid_charge_maximum_power$"],
+        "restore_charge": [r"switch\..*(charge_from_grid|storage_charge_from_grid_function)$", r"number\..*(grid_charge_cutoff_soc|storage_grid_charge_cutoff_state_of_charge)$", r"number\..*(grid_charge_maximum_power|storage_power_of_charge_from_grid)$"],
         # Selling from the battery (only when the user turns it on): checked in the integration's source.
         "export": [(r"number\..*maximum_discharging_power$", "number", "{max_power_w}"),
                    ("huawei_solar.forcible_discharge_soc", "service", {"device_id": "{device_id}", "target_soc": "{target}", "power": "{power_w}"})],
         "optional": [r"number\..*maximum_charging_power$", r"select\..*(?<!emma_)working_mode(_settings)?$",
-                     r"switch\..*charge_from_grid$", r"number\..*grid_charge_cutoff_soc$", r"number\..*grid_charge_maximum_power$"],
+                     r"switch\..*(charge_from_grid|storage_charge_from_grid_function)$", r"number\..*(grid_charge_cutoff_soc|storage_grid_charge_cutoff_state_of_charge)$", r"number\..*(grid_charge_maximum_power|storage_power_of_charge_from_grid)$"],
     },
     # SolaX Gen4+ by remote control (SolaX Modbus "Mode 1", as Predbat does): the planned power is used, and hold
     # ("Enabled No Discharge") lets the sun charge. Its remotecontrol_* entities are off by default in the integration
@@ -387,22 +436,32 @@ PROFILES: dict[str, dict[str, Any]] = {
         "manual_only": True,
         "reassert_s": 1800,
         "keepalive": True,
-        "normal": [(r"select\..*remotecontrol_power_control$", "select", "Disabled"), (r"button\..*remotecontrol_trigger$", "press", None)],
-        "hold": [(r"number\..*remotecontrol_active_power$", "number", "0"), (r"number\..*remotecontrol_duration$", "number", "60"),
-                 (r"number\..*remotecontrol_autorepeat_duration$", "number", "3600"),
-                 (r"select\..*remotecontrol_power_control$", "select", "Enabled No Discharge"), (r"button\..*remotecontrol_trigger$", "press", None)],
-        "charge": [(r"number\..*remotecontrol_active_power$", "number", "{power_w}"), (r"number\..*remotecontrol_duration$", "number", "60"),
-                   (r"number\..*remotecontrol_autorepeat_duration$", "number", "3600"),
-                   (r"select\..*remotecontrol_power_control$", "select", "Enabled Battery Control"), (r"button\..*remotecontrol_trigger$", "press", None)],
-        "export": [(r"number\..*remotecontrol_active_power$", "number", "-{power_w}"), (r"number\..*remotecontrol_duration$", "number", "60"),
-                   (r"number\..*remotecontrol_autorepeat_duration$", "number", "3600"),
-                   (r"select\..*remotecontrol_power_control$", "select", "Enabled Battery Control"), (r"button\..*remotecontrol_trigger$", "press", None)],
+        "normal": [(r"select\..*remotecontrol_power_control(_mode_[\d_]+)?$", "select", "Disabled"), (r"button\..*remotecontrol_trigger(_mode_[\d_]+)?$", "press", None)],
+        "hold": [(r"number\..*remotecontrol_active_power(_mode_[\d_]+)?$", "number", "0"), (r"number\..*remotecontrol_duration(_mode_[\d_]+)?$", "number", "60"),
+                 (r"number\..*remotecontrol_autorepeat_duration(_mode_[\d_]+)?$", "number", "3600"),
+                 (r"select\..*remotecontrol_power_control(_mode_[\d_]+)?$", "select", "Enabled No Discharge"), (r"button\..*remotecontrol_trigger(_mode_[\d_]+)?$", "press", None)],
+        "charge": [(r"number\..*remotecontrol_active_power(_mode_[\d_]+)?$", "number", "{power_w}"), (r"number\..*remotecontrol_duration(_mode_[\d_]+)?$", "number", "60"),
+                   (r"number\..*remotecontrol_autorepeat_duration(_mode_[\d_]+)?$", "number", "3600"),
+                   (r"select\..*remotecontrol_power_control(_mode_[\d_]+)?$", "select", "Enabled Battery Control"), (r"button\..*remotecontrol_trigger(_mode_[\d_]+)?$", "press", None)],
+        "export": [(r"number\..*remotecontrol_active_power(_mode_[\d_]+)?$", "number", "-{power_w}"), (r"number\..*remotecontrol_duration(_mode_[\d_]+)?$", "number", "60"),
+                   (r"number\..*remotecontrol_autorepeat_duration(_mode_[\d_]+)?$", "number", "3600"),
+                   (r"select\..*remotecontrol_power_control(_mode_[\d_]+)?$", "select", "Enabled Battery Control"), (r"button\..*remotecontrol_trigger(_mode_[\d_]+)?$", "press", None)],
     },
     "solax_modbus": {
         "name": "SolaX (Modbus)",
         "match": r"solax",
-        "normal": [(r"select\..*charger_use_mode$", "select", "Self Use Mode")],
-        "hold": [(r"select\..*charger_use_mode$", "select", "Manual Mode"), (r"select\..*manual_mode_select(_\d+)?$", "select", "Stop Charge and Discharge")],
+        # Holding is Self Use with its discharge floor raised to the level now: the battery doesn't discharge, but the
+        # sun still fills it. Manual Mode's "Stop Charge and Discharge" stopped the sun too - with no selling, the
+        # surplus went to the grid for nothing (#56). The owner's own floor is put back when Energy Pilot lets go.
+        "normal": [(r"select\..*charger_use_mode$", "select", "Self Use Mode"),
+                   (r"number\..*selfuse_discharge_min_soc$", "number", "{min_soc}")],
+        "hold": [(r"select\..*charger_use_mode$", "select", "Self Use Mode"),
+                 (r"number\..*selfuse_discharge_min_soc$", "number", "{soc}")],  # the level now (above it could charge from the grid)
+        # An older integration without that number: the hold it had before (no discharge, and no charge either)
+        "hold_without": (r"number\..*selfuse_discharge_min_soc$",
+                         [(r"select\..*charger_use_mode$", "select", "Manual Mode"), (r"select\..*manual_mode_select(_\d+)?$", "select", "Stop Charge and Discharge")]),
+        "optional": [r"number\..*selfuse_discharge_min_soc$"],
+        "eeprom_floor": True,  # that floor is kept in EEPROM (SolaX protocol ★): rewritten in steps of 3 % only
         "charge": [(r"select\..*charger_use_mode$", "select", "Manual Mode"), (r"select\..*manual_mode_select(_\d+)?$", "select", "Force Charge")],
         # Selling from the battery (only when the user turns it on): checked in the integration's source.
         "export": [(r"select\..*charger_use_mode$", "select", "Manual Mode"),
@@ -434,7 +493,7 @@ PROFILES: dict[str, dict[str, Any]] = {
         "match": r"battery_mode|forced_dispatch_duration",
         "normal": [(r"select\..*battery_mode$", "select", "re:self.?consumption")],
         "hold": [(r"number\..*charge_discharge_power$", "number", "0"), (r"number\..*forced_dispatch_duration$", "number", "30"),
-                 (r"select\..*battery_mode$", "select", "re:force.?charge")],
+                 (r"select\..*battery_mode$", "select", "re:^stop$||force.?charge")],  # newer: Stop is standby
         "charge": [(r"number\..*charge_discharge_power$", "number", "{power_w}"), (r"number\..*forced_dispatch_duration$", "number", "30"),
                    (r"select\..*battery_mode$", "select", "re:force.?charge")],
         "export": [(r"number\..*charge_discharge_power$", "number", "{power_w}"), (r"number\..*forced_dispatch_duration$", "number", "30"),
@@ -489,7 +548,8 @@ PROFILES: dict[str, dict[str, Any]] = {
                  (r"switch\..*timed_charge_slot_1_enable$", "off", None), (r"switch\..*timed_discharge_slot_1_enable$", "off", None),
                  (r"number\..*backup_mode_soc$", "number", "{soc}"),
                  (r"button\..*update_charge_times$", "press", None), (r"button\..*update_discharge_times$", "press", None)],
-        "charge": [(r"select\..*energy_storage_control_switch$", "select", "re:backup"), (r"switch\..*timed_discharge_slot_1_enable$", "off", None),
+        # "Backup/Reserve" itself: "Backup/Reserve - No Grid Charging" comes first in the list and would block the charge
+        "charge": [(r"select\..*energy_storage_control_switch$", "select", "re:^backup/reserve$||backup(?!.*no grid)"), (r"switch\..*timed_discharge_slot_1_enable$", "off", None),
                    (r"number\..*timed_charge_start_hours$", "number", "{lease_from_h}"), (r"number\..*timed_charge_start_minutes$", "number", "{lease_from_m}"),
                    (r"number\..*timed_charge_end_hours$", "number", "{lease_to_h}"), (r"number\..*timed_charge_end_minutes$", "number", "{lease_to_m}"),
                    (r"number\..*timed_charge_soc$", "number", "{target}"), (r"number\..*timed_charge_current$", "number", "{charge_a}"),
@@ -500,7 +560,8 @@ PROFILES: dict[str, dict[str, Any]] = {
                    (r"number\..*timed_discharge_end_hours$", "number", "{lease_to_h}"), (r"number\..*timed_discharge_end_minutes$", "number", "{lease_to_m}"),
                    (r"number\..*timed_discharge_current$", "number", "{charge_a}"),
                    (r"switch\..*timed_discharge_slot_1_enable$", "on", None), (r"button\..*update_discharge_times$", "press", None)],
-        "optional": [r"button\..*update_charge_times$", r"button\..*update_discharge_times$", r"number\..*timed_charge_current$",
+        # The times are only sent to the inverter by their "Update … Times" button: never optional
+        "optional": [r"number\..*timed_charge_current$",
                      r"number\..*timed_discharge_current$"],
     },
     # Canadian Solar EP Cube (SkiLtY/ha-ep-cube, the vendor's cloud - no local control): its own force_charge /
@@ -512,9 +573,9 @@ PROFILES: dict[str, dict[str, Any]] = {
         "source": "integration",
         "reassert_s": 1800,
         "normal": [("ep_cube.force_charge_stop", "service", {}), ("ep_cube.force_export_stop", "service", {}),
-                   (r"number\..*ep_cube_self_consumption_reserve$", "number", "{min_soc}")],
+                   (r"number\..*self_consumption_reserve$", "number", "{min_soc}")],
         "hold": [("ep_cube.force_charge_stop", "service", {}), ("ep_cube.force_export_stop", "service", {}),
-                 (r"number\..*ep_cube_self_consumption_reserve$", "number", "{soc}")],
+                 (r"number\..*self_consumption_reserve$", "number", "{soc}")],
         "charge": [("ep_cube.force_export_stop", "service", {}),
                    ("ep_cube.force_charge", "service", {"duration_minutes": 60, "target_pct": "{target}"})],
         "export": [("ep_cube.force_charge_stop", "service", {}),
@@ -522,20 +583,20 @@ PROFILES: dict[str, dict[str, Any]] = {
     },
     "luxpython": {
         "name": "Luxpower (LuxPython)",
-        "match": r"lux_ac_charge_enable|lux_force_discharge_enable",
+        "match": r"lux_(?:\w+_)?(ac_charge_enable|force_discharge_enable)",
         "source": "integration",
-        "normal": [(r"switch\..*lux_ac_charge_enable$", "off", None), (r"switch\..*lux_force_discharge_enable$", "off", None),
-                   (r"number\..*lux_on_grid_discharge_cut_off_soc$", "number", "{min_soc}")],
-        "hold": [(r"switch\..*lux_ac_charge_enable$", "off", None), (r"switch\..*lux_force_discharge_enable$", "off", None),
-                 (r"number\..*lux_on_grid_discharge_cut_off_soc$", "number", "{soc}")],
-        "charge": [(r"switch\..*lux_force_discharge_enable$", "off", None),
-                   (r"time\..*lux_ac_charge_start1$", "time", "{lease_from}"), (r"time\..*lux_ac_charge_end1$", "time", "{lease_to}"),
-                   (r"number\..*lux_ac_battery_charge_level$", "number", "{target}"), (r"switch\..*lux_ac_charge_enable$", "on", None)],
+        "normal": [(r"switch\..*lux_(?:\w+_)?ac_charge_enable$", "off", None), (r"switch\..*lux_(?:\w+_)?force_discharge_enable$", "off", None),
+                   (r"number\..*lux_(?:\w+_)?on_grid_discharge_cut_off_soc$", "number", "{min_soc}")],
+        "hold": [(r"switch\..*lux_(?:\w+_)?ac_charge_enable$", "off", None), (r"switch\..*lux_(?:\w+_)?force_discharge_enable$", "off", None),
+                 (r"number\..*lux_(?:\w+_)?on_grid_discharge_cut_off_soc$", "number", "{soc}")],
+        "charge": [(r"switch\..*lux_(?:\w+_)?force_discharge_enable$", "off", None),
+                   (r"time\..*lux_(?:\w+_)?ac_charge_start1$", "time", "{lease_from}"), (r"time\..*lux_(?:\w+_)?ac_charge_end1$", "time", "{lease_to}"),
+                   (r"number\..*lux_(?:\w+_)?ac_battery_charge_level$", "number", "{target}"), (r"switch\..*lux_(?:\w+_)?ac_charge_enable$", "on", None)],
         # Selling from the battery (only when the user turns it on): forced discharge slot 1 down to the target.
-        "export": [(r"switch\..*lux_ac_charge_enable$", "off", None),
-                   (r"time\..*lux_force_discharge_start1$", "time", "{lease_from}"), (r"time\..*lux_force_discharge_end1$", "time", "{lease_to}"),
-                   (r"number\..*lux_forced_discharge_battery_level$", "number", "{target}"),
-                   (r"number\..*lux_on_grid_discharge_cut_off_soc$", "number", "{min_soc}"), (r"switch\..*lux_force_discharge_enable$", "on", None)],
+        "export": [(r"switch\..*lux_(?:\w+_)?ac_charge_enable$", "off", None),
+                   (r"time\..*lux_(?:\w+_)?force_discharge_start1$", "time", "{lease_from}"), (r"time\..*lux_(?:\w+_)?force_discharge_end1$", "time", "{lease_to}"),
+                   (r"number\..*lux_(?:\w+_)?forced_discharge_battery_level$", "number", "{target}"),
+                   (r"number\..*lux_(?:\w+_)?on_grid_discharge_cut_off_soc$", "number", "{min_soc}"), (r"switch\..*lux_(?:\w+_)?force_discharge_enable$", "on", None)],
     },
     "luxpower": {
         "name": "Luxpower (lxp_modbus)",
@@ -554,10 +615,10 @@ PROFILES: dict[str, dict[str, Any]] = {
     "e3dc_rscp": {
         "name": "E3DC (RSCP)",
         "match": r"e3dc",
-        "normal": [("e3dc_rscp.set_power_mode", "service", {"device_id": "{device_id}", "power_mode": "0"})],
-        "hold": [("e3dc_rscp.set_power_mode", "service", {"device_id": "{device_id}", "power_mode": "1"})],
-        "charge": [("e3dc_rscp.set_power_mode", "service", {"device_id": "{device_id}", "power_mode": "4", "power_value": "{power_w}"})],
-        "export": [("e3dc_rscp.set_power_mode", "service", {"device_id": "{device_id}", "power_mode": "2", "power_value": "{power_w}"})],
+        "normal": [("e3dc_rscp.set_power_mode", "service", {"device_id": "{device_id}", "power_mode": "txt:0"})],
+        "hold": [("e3dc_rscp.set_power_mode", "service", {"device_id": "{device_id}", "power_mode": "txt:1"})],
+        "charge": [("e3dc_rscp.set_power_mode", "service", {"device_id": "{device_id}", "power_mode": "txt:4", "power_value": "{power_w}"})],
+        "export": [("e3dc_rscp.set_power_mode", "service", {"device_id": "{device_id}", "power_mode": "txt:2", "power_value": "{power_w}"})],
     },
     "solaredge_modbus_multi": {
         "name": "SolarEdge (Modbus Multi)",
@@ -637,13 +698,13 @@ PROFILES: dict[str, dict[str, Any]] = {
         "name": "Growatt (cloud, growatt_server)",
         "match": r"battery_discharge_soc_limit_on_grid|charge_from_grid",
         "normal": [(r"number\..*battery_discharge_soc_limit_on_grid$", "number", "{min_soc}"),
-                   (r"number\..*battery_charge_soc_limit$", "number", "100"), (r"switch\..*charge_from_grid$", "off", None),
+                   (r"number\..*battery_charge_soc_limit$", "number", "100"), (r"switch\..*(charge_from_grid|ac_charge)$", "off", None),
                    (r"number\..*battery_discharge_power_limit$", "number", "100"), (r"number\..*battery_charge_power_limit$", "number", "100")],
         "hold": [(r"number\..*battery_discharge_soc_limit_on_grid$", "number", "{soc}"),
-                 (r"number\..*battery_charge_soc_limit$", "number", "100"), (r"switch\..*charge_from_grid$", "off", None),
+                 (r"number\..*battery_charge_soc_limit$", "number", "100"), (r"switch\..*(charge_from_grid|ac_charge)$", "off", None),
                  (r"number\..*battery_charge_power_limit$", "number", "100")],
         "charge": [(r"number\..*battery_charge_soc_limit$", "number", "{target}"),
-                   (r"number\..*battery_charge_power_limit$", "number", "{rate}"), (r"switch\..*charge_from_grid$", "on", None)],
+                   (r"number\..*battery_charge_power_limit$", "number", "{rate}"), (r"switch\..*(charge_from_grid|ac_charge)$", "on", None)],
         "optional": [r"number\..*battery_discharge_power_limit$", r"number\..*battery_charge_power_limit$"],
     },
     # Anker SOLIX Solarbank 2/3/4 and Max AC (thomluther/ha-anker-solix, the cloud), checked in its source (3.9.2).
@@ -663,13 +724,14 @@ PROFILES: dict[str, dict[str, Any]] = {
                    (r"select\..*export_duration$", "select", "Default")],
         "hold": [(r"select\..*charger_use_mode$", "select", "Self Use Mode"),
                  (r"select\..*allow_grid_charge$", "select", "Both Forbidden"),
-                 (r"number\..*battery_minimum_capacity$", "number", "{hold_soc}")],
+                 (r"number\..*battery_minimum_capacity$", "number", "{hold_soc}"),
+                 (r"select\..*export_duration$", "select", "Default")],  # a sale's 60 minutes never run on
         "charge": [(r"number\..*battery_minimum_capacity$", "number", "{min_soc}"),
                    (r"number\..*forcetime_period_1_max_capacity$", "number", "{target}"),
                    (r"time\..*charge_start_1$", "time", "{lease_from}"),
                    (r"time\..*charge_end_1$", "time", "{lease_to}"),
                    (r"select\..*allow_grid_charge$", "select", "Period 1 Allowed"),
-                   (r"select\..*charger_use_mode$", "select", "Force Time Use")],
+                   (r"select\..*charger_use_mode$", "select", "Force Time Use"), (r"select\..*export_duration$", "select", "Default")],
         "export": [(r"number\..*battery_minimum_capacity_grid_?tied$", "number", "{min_soc}"),
                    (r"select\..*export_duration$", "select", "60 Minutes"),
                    (r"number\..*grid_export_limit$", "number", "-{power_w}"),
@@ -720,6 +782,7 @@ PROFILES: dict[str, dict[str, Any]] = {
                    (r"switch\.(.*_)?feedingrid$", "on", None), (r"number\.(.*_)?forceddischgsoclimit$", "number", "{target}"),
                    (r"switch\.(.*_)?forceddischg$", "on", None)],
         "optional": [r"switch\.(.*_)?feedingrid$"],
+        "restore": [r"switch\.(.*_)?feedingrid$"],  # the owner's own feed-in setting, back after selling
     },
     # Voltronic / Axpert through docker-voltronic-homeassistant (MQTT): no entities to set - raw commands on its topic
     # (its README). Can't be found by itself (no controls to see): chosen by hand.
@@ -793,10 +856,10 @@ PROFILES: dict[str, dict[str, Any]] = {
         "name": "Anker SOLIX (Solarbank)",
         "match": r"solarbank|anker_solix",
         "source": "integration",
-        "normal": [(r"select\..*_usage_mode$", "select", "re:^smart(meter)?$")],
-        "hold": [(r"select\..*_usage_mode$", "select", "manual"), (r"number\..*_system_load_preset$", "number", "0")],
-        "charge": [(r"select\..*_usage_mode$", "select", "backup")],
-        "export": [(r"select\..*_usage_mode$", "select", "manual"), (r"number\..*_system_load_preset$", "number", "{power_w}")],
+        "normal": [(r"select\..*_(preset_)?usage_mode$", "select", "re:^smart(meter)?$")],
+        "hold": [(r"select\..*_(preset_)?usage_mode$", "select", "manual"), (r"number\..*_(system_load_preset|preset_system_output_power)$", "number", "0")],
+        "charge": [(r"select\..*_(preset_)?usage_mode$", "select", "backup")],
+        "export": [(r"select\..*_(preset_)?usage_mode$", "select", "manual"), (r"number\..*_(system_load_preset|preset_system_output_power)$", "number", "{power_w}")],
     },
     # GivEnergy through GivTCP (britkat1980/giv_tcp, MQTT: select.givtcp_<serial>_mode …), checked in its source (3.6.14).
     # Not its "Force Charge"/"Force Export": those put the old settings back by themselves afterwards and would undo
@@ -843,7 +906,7 @@ PROFILES: dict[str, dict[str, Any]] = {
                    ("givenergy_local.enable_timed_charge", "service",
                     {"device_id": "{device_id}", "start_time": "{lease_from}", "end_time": "{lease_to}", "charge_target": "{target}"})],
         # Selling from the battery (only when the user turns it on): checked in the integration's source.
-        "export": [(r"select\..*battery_pause_mode$", "select", "Not Paused"), (r"number\..*battery_discharge_power_limit$", "number", "{max_power_w}"),
+        "export": [(r"select\..*battery_pause_mode$", "select", "Not Paused"), (r"number\..*battery_discharge_power_limit$", "number", "{power_w}"),
                    ("givenergy_local.activate_mode_timed_export", "service", {"device_id": "{device_id}", "start_time": "{lease_from}", "end_time": "{lease_to}"})],
         # The pause mode only comes with firmware that has it (#92); the power limits always come
         "optional": [r"number\..*battery_charge_power_limit$", r"select\..*battery_pause_mode$"],
@@ -854,7 +917,8 @@ PROFILES: dict[str, dict[str, Any]] = {
         "name": "Solis (Solis Modbus)",
         "match": r"solis",
         "source": "integration",
-        "reassert_s": 600,
+        # Written again every 4 minutes: its remote control was seen dropping back to None after about 5 (#352)
+        "reassert_s": 240,
         "keepalive": True,  # the timer only starts again when written - so written even if HA shows the value
         "normal": [(r"select\..*rc_force_charge_discharge$", "select", "None")],
         "hold": [(r"select\..*rc_force_charge_discharge$", "select", "Solis RC Force Battery Charge"),
@@ -967,6 +1031,10 @@ PROFILES: dict[str, dict[str, Any]] = {
 
 # Chargers: almost every integration has a switch to start/stop and a number for the current.
 CHARGER_SWITCH = r"switch\..*(charg|enable|is_enabled|charge_control|charging_allowed|start_stop|pause|resume)"
+# Switches on a charger that don't start or stop it: a mode, a lock, a light, a schedule … ("charger_operation_mode")
+NOT_CHARGER_SWITCH = r"(?<![a-z0-9])(?:mode|operation|lock|locked|schedul\w*|timer|leds?|light|display|sound|notif\w*|eco|" \
+                     r"boost|smart|solar|sun|phases?|balanc\w*|cable|update|debug|restart|reboot|discharg\w*|v2g|grid|" \
+                     r"limit|price)(?![a-z0-9])"
 CHARGER_CURRENT = r"number\..*(current|ampere|amp|charging_limit|dynamic_limit)"
 CHARGER_CURRENT_SELECT = r"select\..*(current|ampere|courant|strom)"  # VEVOR (Tuya) and others: the current as a list
 # Chargers by integration - from each integration's own source code. The current is in amps; {device_id} is the
@@ -986,14 +1054,15 @@ CHARGER_SERVICES = {
     "zaptec": {"charge": [(r"number\..*available_current$", "number", "{current}"), (r"button\..*resume_charging$", "press", None)],
                "stop": [(r"button\..*stop_charging$", "press", None)]},
     # go-e (marq24/ha-goecharger-api2): "Requested current" and "Force state" (2 = charge, 1 = don't charge)
-    "goecharger_api2": {"charge": [(r"number\..*_amp$", "number", "{current}"), (r"select\..*_frc$", "select", "2")],
+    # (never the load balancer's "lot_amp")
+    "goecharger_api2": {"charge": [(r"number\.(?!.*lot_amp).*_amp$", "number", "{current}"), (r"select\..*_frc$", "select", "2")],
                         "stop": [(r"select\..*_frc$", "select", "1")]},
     # Wallbox (built in): "Maximum charging current" and "Pause/resume" (on = charging)
     "wallbox": {"charge": [(r"number\..*maximum_charging_current$", "number", "{current}"), (r"switch\..*pause_resume$", "on", None)],
                 "stop": [(r"switch\..*pause_resume$", "off", None)]},
     # Peblar (built in): "Charge limit" and "Charge"
-    "peblar": {"charge": [(r"number\..*charge_limit$", "number", "{current}"), (r"switch\..*_charge$", "on", None)],
-               "stop": [(r"switch\..*_charge$", "off", None)]},
+    "peblar": {"charge": [(r"number\..*charge(_current)?_limit$", "number", "{current}"), (r"switch\.(?!.*always_charge).*_charge$", "on", None)],
+               "stop": [(r"switch\.(?!.*always_charge).*_charge$", "off", None)]},
     # OCPP (lbbrhzn/ocpp): "Maximum Current" and "Charge Control"
     "ocpp": {"charge": [(r"number\..*maximum_current$", "number", "{current}"), (r"switch\..*charge_control$", "on", None)],
              "stop": [(r"switch\..*charge_control$", "off", None)]},
@@ -1003,22 +1072,26 @@ CHARGER_SERVICES = {
     # Ohme (built in): no current control - "Charge mode" max charge / paused
     # Handed back to Ohme's own smart charging when Energy Pilot lets go - "max charge" overrides the target set in the
     # Ohme app (Predbat does the same)
-    "ohme": {"charge": [(r"select\..*charge_mode$", "select", "max_charge")], "stop": [(r"select\..*charge_mode$", "select", "paused")],
+    "ohme": {"onoff": True,  # no current from Home Assistant: full power or nothing - the plan knows it
+             "charge": [(r"select\..*charge_mode$", "select", "max_charge")], "stop": [(r"select\..*charge_mode$", "select", "paused")],
              "hand_back": [(r"select\..*charge_mode$", "select", "re:^smart")]},
     # evcc (marq24/ha-evcc): the loadpoint's "Mode" - now / off (evcc keeps its own current and phases)
     # Handed back to evcc's own planning ("smart"; "pv" in evcc before 0.200) when Energy Pilot lets go - else it would
     # stay at "off" or "now" and the owner's evcc plans would stop working.
-    "evcc_intg": {"charge": [(r"select\..*_mode$", "select", "now")], "stop": [(r"select\..*_mode$", "select", "off")],
+    "evcc_intg": {"onoff": True,
+                  "charge": [(r"select\..*_mode$", "select", "now")], "stop": [(r"select\..*_mode$", "select", "off")],
                   "hand_back": [(r"select\..*_mode$", "select", "re:^(smart|pv)$")]},
     # Hypervolt (gndean/home-assistant-hypervolt-charger): "Activation Mode" starts and stops it (Plug and Charge /
     # Schedule Charge - its own schedule then decides, so keep it empty), "Max Current" the speed, Boost = full power
     # (its Eco modes would only use the sun the house battery leaves)
-    "hypervolt_charger": {"charge": [(r"select\..*charge_mode$", "select", "Boost"), (r"number\..*max_current$", "number", "{current}"),
+    # (the current mode only - never a schedule session's own "charge mode"; the integration's option is "Schedule")
+    "hypervolt_charger": {"charge": [(r"select\.(?!.*schedule_session).*charge_mode$", "select", "Boost"), (r"number\..*max_current$", "number", "{current}"),
                                      (r"select\..*activation_mode$", "select", "Plug and Charge")],
-                          "stop": [(r"select\..*activation_mode$", "select", "Schedule Charge")]},
+                          "stop": [(r"select\..*activation_mode$", "select", "re:^schedule")]},
     # myenergi zappi (CJNE/ha-myenergi): "Charge Mode" Fast / Stopped (no current control)
     # Handed back as Eco+ when Energy Pilot lets go: "Stopped" would end the zappi's own solar diversion (Predbat)
-    "myenergi": {"charge": [(r"select\..*charge_mode$", "select", "Fast")], "stop": [(r"select\..*charge_mode$", "select", "Stopped")],
+    "myenergi": {"onoff": True,
+                 "charge": [(r"select\..*charge_mode$", "select", "Fast")], "stop": [(r"select\..*charge_mode$", "select", "Stopped")],
                  "hand_back": [(r"select\..*charge_mode$", "select", "re:^eco\\+")]},
 }
 
@@ -1074,10 +1147,25 @@ def alpha_windows(now: Any, start: Any = None, end: Any = None) -> dict[str, str
         lease[k + "_h"], lease[k + "_m"] = (int(x) for x in lease[k].split(":"))
     return {**win, **lease,
             "park_c_from": hm(q + timedelta(hours=12)), "park_c_to": hm(q + timedelta(hours=12, minutes=15)),
-            "park_d_from": hm(q + timedelta(hours=12, minutes=30)), "park_d_to": hm(q + timedelta(hours=12, minutes=45))}
+            "park_d_from": hm(q + timedelta(hours=12, minutes=30)), "park_d_to": hm(q + timedelta(hours=12, minutes=45)),
+            **_park_minutes(q)}
+
+
+def _park_minutes(q: Any) -> dict[str, str]:
+    """Two one-minute windows about 12 h from now, apart and within one day (Sofar ME: a window not in use)."""
+    from datetime import timedelta
+
+    p = q + timedelta(hours=12)
+    if p.hour == 23 and p.minute > 0:
+        p = p.replace(minute=0)  # never over midnight
+    hm = lambda d: d.strftime("%H:%M")  # noqa: E731
+    return {"park1_from": hm(p), "park1_to": hm(p + timedelta(minutes=1)),
+            "park2_from": hm(p + timedelta(minutes=30)), "park2_to": hm(p + timedelta(minutes=31))}
 
 
 def fill(value: Any, ctx: dict[str, Any]) -> Any:
+    if isinstance(value, str) and value.startswith("txt:"):
+        return value[4:]  # "txt:0": the text "0", as an integration that wants a string (E3DC's power_mode) takes it
     if isinstance(value, str) and re.fullmatch(r"-?\d+(?:\.\d+)?", value):
         return float(value) if "." in value else int(value)  # a plain number in a profile ("0")
     if isinstance(value, str) and "{" in value:
@@ -1123,8 +1211,9 @@ def _find(pattern: str, entities: list[str]) -> str | None:
 
 
 def check(steps: dict[str, list], entities: list[str], optional: list[str] | None = None,
-          services: set[str] | None = None) -> dict[str, dict[str, Any]]:
-    """For each intent: the controls found, and the required ones that are missing."""
+          services: set[str] | None = None, regs: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    """For each intent: the controls found, and the required ones that are missing. regs: the inverter's registers
+    for controls its integration has no entity for (registers.py) - found too, as "register 0x1200"."""
     out = {}
     for intent, items in steps.items():
         found, missing = [], []
@@ -1134,6 +1223,8 @@ def check(steps: dict[str, list], entities: list[str], optional: list[str] | Non
                 (found if ok else missing).append({"control": pattern, "entity": pattern if ok else None, "optional": False})
                 continue
             entity = _find(pattern, entities)
+            if entity is None and regs and (spec := regs["controls"].get(pattern)):
+                entity = f"register {spec['addr']:#06x}"
             opt = pattern in (optional or [])
             row = {"control": pattern, "entity": entity, "optional": opt}
             (found if entity or opt else missing).append(row)
@@ -1147,8 +1238,11 @@ def missing(result: dict[str, dict[str, Any]]) -> list[str]:
     return [m["control"] for intent, r in result.items() if intent != "export" for m in r["missing"]]
 
 
-def resolve(steps: list, entities: list[str], ctx: dict[str, Any]) -> list[dict[str, Any]]:
-    """The service calls a list of steps means for these entities (steps whose control isn't there are left out)."""
+def resolve(steps: list, entities: list[str], ctx: dict[str, Any], regs: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """The service calls a list of steps means for these entities (steps whose control isn't there are left out).
+    regs: a control without an entity is written to the inverter's register instead (registers.py)."""
+    from . import registers
+
     calls = []
     for pattern, kind, value in steps:
         if kind == "service":
@@ -1160,6 +1254,19 @@ def resolve(steps: list, entities: list[str], ctx: dict[str, Any]) -> list[dict[
             continue
         entity = _find(pattern, entities)
         if entity is None:
+            spec = regs["controls"].get(pattern) if regs else None
+            if spec is not None and regs.get("device"):
+                try:
+                    want = fill(value, ctx)
+                except KeyError:
+                    continue
+                if kind == "time" and isinstance(want, str) and want.count(":") == 2:
+                    want = want.rsplit(":", 1)[0]
+                word = registers.encode(spec, kind, want, ctx, (regs.get("raw") or {}).get(spec["addr"]))
+                if word is not None:
+                    domain, service = registers.SOLARMAN_WRITE.split(".", 1)
+                    calls.append({"domain": domain, "service": service,
+                                  "data": {"device": regs["device"], regs.get("field") or "address": spec["addr"], "values": [word]}})
             continue
         domain = entity.split(".")[0]
         if kind == "select":
@@ -1189,14 +1296,22 @@ def resolve(steps: list, entities: list[str], ctx: dict[str, Any]) -> list[dict[
         elif kind == "time":  # a time entity (SolaX Gen3's charge window): "HH:MM" from the context
             t = str(fill(value, ctx))
             calls.append({"domain": "time", "service": "set_value", "data": {"entity_id": entity, "time": t if t.count(":") == 2 else t + ":00"}})
+    if regs and regs.get("block"):
+        # only a whole block (every value from this plan) - never filled from readings up to half an hour old
+        calls = registers.merge(calls, regs["block"], None, regs.get("field") or "address")
     return calls
 
 
-def guess_profile(entities: list[str], platforms: set[str], model: str | None = None) -> str | None:
-    """The built-in profile for the inverter in this home: its model first, then its integration or entity names."""
+def guess_profile(entities: list[str], platforms: set[str], model: str | None = None,
+                  by_register: set[str] | None = None) -> str | None:
+    """The built-in profile for the inverter in this home: its model first, then its integration or entity names.
+    by_register: profiles whose controls were found in the inverter's own registers (registers.py) - they fit."""
     auto = {k: p for k, p in PROFILES.items() if not p.get("manual_only")}  # some are only ever picked by hand
+    regs_ok = by_register or set()
 
     def fits(p: dict) -> bool:
+        if any(PROFILES.get(k) is p for k in regs_ok):
+            return True
         hits = [s for steps in (p["normal"], p["hold"], p["charge"]) for s in steps if s[1] != "service"]
         if not hits:
             return True  # all by services (Alpha ESS): the integration's name is all there is
@@ -1205,6 +1320,9 @@ def guess_profile(entities: list[str], platforms: set[str], model: str | None = 
     if model:
         # The model only counts when the profile's controls are there too: a Deye through deye_modbus or Solar
         # Assistant (MQTT) has none of Solarman's programme controls (#62-64)
+        for key in regs_ok:  # read and checked in its own registers: that one, before a profile that only half fits
+            if key in auto and auto[key].get("models") and re.search(auto[key]["models"], model, re.I):
+                return key
         for key, p in auto.items():
             if p.get("models") and re.search(p["models"], model, re.I) and fits(p) and \
                     (any(re.search(p["match"], e) for e in entities) or key.split("_")[0] in platforms or any(key.startswith(x) for x in platforms if x)):
@@ -1225,8 +1343,12 @@ def guess_profile(entities: list[str], platforms: set[str], model: str | None = 
 
 
 def pick_option(pattern: str, options: list[str]) -> str | None:
-    """The first option that matches the pattern, ignoring case."""
-    return next((o for o in options if re.search(pattern, str(o), re.I)), None)
+    """The first option that matches the pattern, ignoring case. "a||b": a if any option has it, else b (a newer
+    version's own option first, an older one's after)."""
+    for alt in pattern.split("||"):
+        if (hit := next((o for o in options if re.search(alt, str(o), re.I)), None)) is not None:
+            return hit
+    return None
 
 
 def _amp_option(options: list[str], current: float) -> str | None:
@@ -1282,13 +1404,21 @@ def lowest_amps(entities: list[str], states: dict[str, Any] | None) -> int | Non
     return None
 
 
+def _not_start(e: str) -> bool:
+    """A charger's switch that doesn't start it (a mode, a lock, a light): told by the integration's own key when
+    there is one, else by the end of the id - not the device's name in front ("smart_charger_enabled" is a start)."""
+    key = ALIASES.get(e)
+    tail = "_".join(e.split(".", 1)[-1].split("_")[-2:])
+    return bool(re.search(NOT_CHARGER_SWITCH, key if key else tail))
+
+
 def charger_switch(entities: list[str], lone_ok: bool = False) -> str | None:
     """The switch that starts and stops the charger: one named for it - or, on the charger's (or its power meter's)
     own device, its only switch (a Shelly or a smart plug the charger is plugged into)."""
-    named = next((e for e in entities if hit(CHARGER_SWITCH, e)), None)
+    named = next((e for e in entities if hit(CHARGER_SWITCH, e) and not _not_start(e)), None)
     if named or not lone_ok:
         return named
-    switches = [e for e in entities if e.startswith("switch.")]
+    switches = [e for e in entities if e.startswith("switch.") and not _not_start(e)]
     return switches[0] if len(switches) == 1 else None
 
 
@@ -1301,15 +1431,19 @@ def charger_hand_back(platform: str | None, entities: list[str]) -> list[dict[st
 
 def charger_calls(intent: str, entities: list[str], platform: str | None, current: float,
                   device_id: str | None = None, states: dict[str, Any] | None = None,
-                  switch: str | None = None, chosen: str | None = None) -> list[dict[str, Any]]:
+                  switch: str | None = None, chosen: str | None = None, shared_circuit: bool = False) -> list[dict[str, Any]]:
     """Start at a current, or stop - by the charger integration's own way where known, else its switch and number.
     A switch the user picked (chosen) is used as well with a known integration: an Easee that waits for a start
     ("awaiting start") isn't started by "resume", but by the owner's own start/stop switch."""
     ctx = {"current": round(current), "device_id": device_id or ""}
     if platform in CHARGER_SERVICES:
         calls = resolve(CHARGER_SERVICES[platform][intent], entities, ctx)
-        if chosen and chosen.split(".")[0] in ("switch", "input_boolean"):
-            on = (intent == "charge") != hit(r"pause", chosen)
+        if shared_circuit:  # another charger on the same circuit: only this charger's own limit
+            calls = [c for c in calls if c.get("service") != "set_circuit_dynamic_limit"]
+        if chosen and chosen.split(".")[0] in ("switch", "input_boolean") and \
+                not any((c.get("data") or {}).get("entity_id") == chosen for c in calls):
+            # a "pause" switch is on while paused - Wallbox's "pause_resume" is on while charging
+            on = (intent == "charge") != (hit(r"pause", chosen) and not hit(r"pause_resume", chosen))
             calls.append({"domain": chosen.split(".")[0], "service": "turn_on" if on else "turn_off", "data": {"entity_id": chosen}})
         return calls
     switch = switch or charger_switch(entities)

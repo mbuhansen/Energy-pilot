@@ -41,6 +41,8 @@ def candidates(states: dict[str, Any]) -> list[dict[str, Any]]:
     return sorted(out, key=lambda c: (not c["entity_id"].startswith("number."), c["name"]))
 
 
+PUT_BACK_TRIES = 10  # rounds the owner's value is written again until the entity shows it
+
 class Curtail:
     def __init__(self, ha: Any, ov: Any, controller: Any) -> None:
         self.ha, self.ov, self.ctl = ha, ov, controller
@@ -78,6 +80,10 @@ class Curtail:
         sells = eng.sell_prices()
         if sells:
             return eng.sell_at(sells, now, 0.0)
+        if self.ov.settings.get("sell") and hasattr(eng, "sell_fixed"):
+            # A fixed feed-in price (less its fee) is what selling earns - not the buying price: paid 0.6 a kWh while
+            # buying is below 0 isn't a reason to stop, and a fee above the price is (every kWh sold costs).
+            return eng.sell_fixed()
         rows = [h for h in (self.ov.plan() or {}).get("hours") or [] if h.get("t") and h.get("price") is not None]
         past = [h for h in rows if datetime.fromisoformat(h["t"]) <= now]
         price = past[-1]["price"] if past else None
@@ -92,6 +98,35 @@ class Curtail:
             return str(c.get("value") or "") or None
         return None
 
+    def _fit(self, e: str, v: str) -> tuple[str | None, bool]:
+        """The value as the entity takes it: a number inside its min/max on its step, an option it has. Returns
+        (value, exact) - exact False when it had to be moved; None when it can't be set at all."""
+        a = (self.ha.states.get(e) or {}).get("attributes") or {}
+        if e.startswith("number."):
+            try:
+                n = float(v)
+            except (TypeError, ValueError):
+                return None, False
+            lo, hi, step = (a.get(k) for k in ("min", "max", "step"))
+            m = n
+            try:
+                if lo is not None:
+                    m = max(m, float(lo))
+                if hi is not None:
+                    m = min(m, float(hi))
+                if step and float(step) > 0:
+                    base = float(lo or 0)
+                    m = base + round((m - base) / float(step)) * float(step)
+                    if hi is not None:
+                        m = min(m, float(hi))
+            except (TypeError, ValueError):
+                m = n
+            m = round(m, 6)
+            return (str(int(m)) if float(m).is_integer() else str(m)), abs(m - n) < 1e-6
+        if e.startswith("select.") and a.get("options") and v not in a["options"]:
+            return None, False
+        return v, True
+
     async def _set(self, e: str, v: str) -> bool:
         try:
             if e.startswith("number."):
@@ -102,8 +137,11 @@ class Curtail:
             elif e.startswith("switch."):
                 await self.ha.call_service("switch", f"turn_{'on' if v == 'on' else 'off'}", {"entity_id": e})
             return True
-        except Exception:  # noqa: BLE001
-            _LOGGER.warning("Could not set %s", e, exc_info=True)
+        except Exception as err:  # noqa: BLE001 - the inverter said no (shown, not an error in Energy Pilot itself)
+            from .selftest import error_kind
+
+            _LOGGER.warning("Could not set %s to %s: %s", e, v, err)
+            self.last = {**(self.last or {}), "failed": error_kind(f"{e.split('.')[0]}.set: {err}")}
             return False
 
     async def tick(self) -> None:
@@ -111,6 +149,9 @@ class Curtail:
         if c.get("on") and not c.get("entity") and (sg := self.suggest()):
             self.ov.save({"curtail": {**c, **sg}})  # turned on: chosen from the brand (it can be changed)
             c = self.cfg
+        if not self.testing and not c.get("on") and (left := self.ov.settings.get("curtail_saved")) is not None:
+            # Turned off while selling was stopped: the owner's values still go back (they were left at 0 before).
+            self.ov.save({"curtail_saved": await self._put_back(left) or None})
         if self.testing or not c.get("on") or not self.targets():
             if not c.get("on"):
                 self.last = {}
@@ -121,6 +162,8 @@ class Curtail:
         saved = self.ov.settings.get("curtail_saved")
         self.last = {"want": want, "sell": sell, "mode": mode, "active": saved is not None, "t": time.time()}
         if mode != "control":
+            if saved is not None:  # left stopped when control ended: the owner's values back (tried again until done)
+                self.ov.save({"curtail_saved": await self._put_back(saved) or None})
             return
         # The battery is selling, or the test drives it: the same setting (a Deye's limit mode) is the battery's now.
         busy = self.ctl and ("battery" in getattr(self.ctl, "testing", set())
@@ -128,26 +171,64 @@ class Curtail:
         if want and busy:
             return
         if want:
+            # A stop the setting can't take (an export limit that can't go to 0, an option it doesn't have) isn't
+            # written over and over: shown as not possible here instead - and selling isn't shown as stopped.
+            fits = [(e, *self._fit(e, v)) for e, v in self.targets()]
+            bad = [e for e, v, exact in fits if v is None or not exact]
+            if bad:
+                self.last = {**self.last, "unsupported": bad[0]}
+            if not any(v is not None and exact for _e, v, exact in fits):
+                return
             if saved is None:
                 saved = {e: st for e, _v in self.targets() if (st := (self.ha.states.get(e) or {}).get("state")) not in (None, "unknown", "unavailable")}
                 self.ov.save({"curtail_saved": saved})  # the owner's own values, put back afterwards
             again = time.time() - float(c.get("_t") or 0) > RESET_S
-            todo = [(e, v) for e, v in self.targets() if again or (self.ha.states.get(e) or {}).get("state") != v]
+            todo = [(e, v) for e, v, exact in fits if v is not None and exact and (again or not self._shows(e, v))]
             ok = [await self._set(e, v) for e, v in todo]
             if todo and all(ok):
                 _LOGGER.info("Selling stopped - the price is %s", sell)
                 self.ov.save({"curtail": {**c, "_t": time.time()}})
         elif saved is not None:
-            await self._put_back(saved)
-            self.ov.save({"curtail_saved": None})
+            # Only what was put back is forgotten: a value that couldn't be written (the link was down) is kept and
+            # tried again next round - else the export limit stayed at 0 for good, and the next stop would even save
+            # that 0 as the owner's own value.
+            self.ov.save({"curtail_saved": await self._put_back(saved) or None})
 
-    async def _put_back(self, saved: dict[str, Any]) -> None:
+    def _shows(self, e: str, v: Any) -> bool | None:
+        """Does the entity show this value now? None: it can't tell (gone, unknown)."""
+        st = (self.ha.states.get(e) or {}).get("state")
+        if st in (None, "unknown", "unavailable"):
+            return None
+        try:
+            return abs(float(st) - float(v)) < 0.01
+        except (TypeError, ValueError):
+            return str(st) == str(v)
+
+    async def _put_back(self, saved: dict[str, Any]) -> dict[str, Any]:
+        """The owner's values back. Returns those not back yet: written, but only forgotten once the entity really
+        shows the value (Home Assistant saying "done" while the inverter kept 0 isn't enough) - at most a few rounds
+        for one that never shows it (a write-only control)."""
         if "entity" in saved and "value" in saved and len(saved) == 2:
             saved = {saved["entity"]: saved["value"]}  # (an older version kept one)
+        tries = dict(self.ov.settings.get("curtail_tries") or {})
+        left = {}
         for e, v in saved.items():
-            if v is not None:
-                await self._set(e, str(v))
+            if v is None or self._shows(e, v):
+                tries.pop(e, None)
+                continue  # back: done
+            tries[e] = tries.get(e, 0) + 1
+            if await self._set(e, str(v)):
                 _LOGGER.info("Selling allowed again - %s back to %s", e, v)
+                if self._shows(e, v):
+                    tries.pop(e, None)
+                    continue  # already seen back
+            if tries[e] < PUT_BACK_TRIES:
+                left[e] = v
+            else:
+                _LOGGER.warning("Could not see %s back at %s after %d tries - left as it is", e, v, tries[e])
+                tries.pop(e, None)
+        self.ov.save({"curtail_tries": tries})
+        return left
 
     async def test(self) -> dict[str, Any]:
         """The guide's test: stop selling for up to 2 minutes and see the export fall to (nearly) 0 - then put it back."""
@@ -160,6 +241,8 @@ class Curtail:
         res["grid_before"] = grid
         if not self.targets():
             res["result"] = "no_setting"
+        elif bad := [e for e, v in self.targets() if not self._fit(e, v)[1]]:
+            res["result"], res["unsupported"] = "rejected", bad[0]  # it can't take that value - tested as a refusal
         elif grid is None or grid > -150:
             res["result"] = "no_sun"  # nothing is sold right now - nothing to see
         else:
@@ -181,7 +264,8 @@ class Curtail:
                             break
                 res["states_after"] = {e: (self.ha.states.get(e) or {}).get("state") for e, _v in self.targets()}
             finally:
-                await self._put_back(saved)
+                if failed := await self._put_back(saved):
+                    self.ov.save({"curtail_saved": failed})  # tried again by the next rounds (tick)
                 self.testing = False
         self.ov.save({"curtail_test": res})
         _LOGGER.info("Stop-selling test: %s", res["result"])

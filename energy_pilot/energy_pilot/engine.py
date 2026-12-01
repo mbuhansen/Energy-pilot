@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta
 import asyncio
 import copy
 import logging
+import bisect
 import math
 import re
 from statistics import median
@@ -78,6 +79,32 @@ def over_cap(hours: list[Hour], p: Plan, cap: float) -> list[Hour]:
                 out.append(h)
             sold += kwh
     return out
+
+
+def shortfall(hours: list[Hour], chosen: list[datetime], kw: float, need: float, ready: datetime | None,
+              now: datetime | None = None) -> dict[str, Any]:
+    """When the car must be ready: what the planned hours won't get it (kWh) - said, not hidden. Nothing when it
+    gets there, or when no time is set (it then simply charges within the day). Only the time of each slot between
+    now and leaving counts (a slot half gone, or running past the time it leaves, gives that much less)."""
+    if not ready or need <= 0:
+        return {}
+    at = set(chosen)
+    got = 0.0
+    for h in hours:
+        if h.start in at:
+            a, b = max(h.start, now or h.start), min(h.start + timedelta(hours=h.length), ready)
+            got += kw * max(0.0, (b - a).total_seconds() / 3600)
+    short = need - got
+    return {"short_kwh": round(short, 1), "ready": ready.isoformat()} if short > 0.5 else {"ready": ready.isoformat()}
+
+
+def known_first(rows: list[dict]) -> list[float]:
+    """The prices the plan counts on: a guessed one ("est": tomorrow's before they're out) capped at the dearest known
+    price ahead. Holding the battery for later then always rests on a known price - a guess that tomorrow is dear
+    never by itself stops it covering tonight's dear hours. The guess is still shown as it is."""
+    known = [r["price"] for r in rows if not r.get("est")]
+    top = max(known) if known else None
+    return [min(r["price"], top) if r.get("est") and top is not None else r["price"] for r in rows]
 
 
 def computed_house(grid: dict, pv: dict, batt: dict, ev: dict, grid_sign: int = 1, batt_sign: int = 1) -> list[tuple[datetime, float]]:
@@ -227,8 +254,13 @@ def end_price(hours: list[Hour], b: Battery) -> float:
 TARGET_PENALTY = 1000.0  # per % short of a target, times the dearest price: a target wins over any saving
 
 
-def target_levels(hours: list[Hour], targets: tuple, at: tuple = ()) -> dict[int, float]:
-    """Slot boundary (index i = before slot i, n = after the last) -> the least % the user wants there."""
+def target_levels(hours: list[Hour], targets: tuple, at: tuple = (), pct_per_h: float | None = None,
+                  cap: float = 100.0) -> dict[int, float]:
+    """Slot boundary (index i = before slot i, n = after the last) -> the least % the user wants there.
+
+    A target at a given time (a storm, "charge to X % by then") counts at the last boundary before it - reached in
+    time, not a slot late. One past the known prices: by their end, what can't still go in after them (pct_per_h:
+    how fast it charges) - so it isn't left too late when the next prices come."""
     if not hours or not (targets or at):
         return {}
     start, end = hours[0].start, hours[-1].start + timedelta(hours=hours[-1].length)
@@ -236,8 +268,12 @@ def target_levels(hours: list[Hour], targets: tuple, at: tuple = ()) -> dict[int
     req: dict[int, float] = {}
     for t, soc in at:
         if start < t <= end:
-            i = next(x for x in range(1, len(bounds)) if bounds[x] >= t)
+            i = max(1, max(x for x in range(len(bounds)) if bounds[x] <= t))
             req[i] = max(req.get(i, 0.0), float(soc))
+        elif t > end and pct_per_h:
+            need = min(float(soc) - pct_per_h * (t - end).total_seconds() / 3600, cap)  # (not past the grid limit yet)
+            if need > 0:
+                req[len(bounds) - 1] = max(req.get(len(bounds) - 1, 0.0), need)
     for hh, mm, soc in targets:
         base = start.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
         for k in range(-1, 4):
@@ -258,10 +294,44 @@ def cheap_slots(hours: list[Hour], share: float = 0.25) -> frozenset:
     return frozenset(h.start for h in hours if h.price <= cut + 1e-9)
 
 
+PEAK_STEPS_KW = (0.0, 1.0, 2.0)  # power tariff: the new peaks tried above the month's so far
+
+
 def plan_battery(hours: list[Hour], soc_now: float, b: Battery, end_value: float | None = None, step_pct: float | None = None) -> Plan:
-    """The cheapest way through the hours, starting at soc_now (%)."""
-    if not hours:
-        return Plan()
+    """The cheapest way through the hours, starting at soc_now (%).
+
+    A power tariff is paid once for the month's peak, not for every slot over it - so the plan can't simply add a cost
+    per slot (three slots over the peak were paid three times, and one big peak looked cheaper than a few small ones).
+    Instead the plan is made with the peak held at a few levels (the month's so far, a little above, no limit), each
+    is priced with its own peak paid once, and the cheapest wins."""
+    # Every slot with real numbers only: a "nan" or an infinite price, use or sun made the whole plan meaningless (a
+    # slot without a finite way through took the first choice by default). Such a slot is left out - not followed.
+    hours = [h for h in hours if h.length and h.length > 0 and all(
+        isinstance(v, (int, float)) and math.isfinite(v) for v in (h.price, h.sell, h.house, h.sun))]
+    if not hours or not b.capacity_kwh or b.capacity_kwh <= 0:
+        return Plan()  # (no battery size: nothing to plan - and every step below divides by it)
+    if b.peak_kw is None or not b.peak_price:
+        return _plan_battery(hours, soc_now, b, end_value, step_pct, None)[0]
+    free = _plan_battery(hours, soc_now, b, end_value, step_pct, None)
+    top = max((s.grid_kwh / h.length for s, h in zip(free[0].steps, hours) if h.start not in b.peak_free and h.length), default=0.0)
+    if top <= b.peak_kw + 1e-9:
+        return free[0]  # no new peak even without holding it: nothing to weigh (most hours - one plan, as fast as before)
+    tries = [free] + [_plan_battery(hours, soc_now, b, end_value, step_pct, b.peak_kw + up)
+                      for up in PEAK_STEPS_KW if b.peak_kw + up < top - 1e-9]
+    return min(tries, key=lambda t: t[1])[0]
+
+
+def _peak_cost(hours: list[Hour], grids: list[float], b: Battery) -> float:
+    """What the plan's highest slot over the month's peak so far adds to the bill - once (per kW, the price already
+    shared out over the days counted: Norway and Sweden take the average of three)."""
+    top = max((g / h.length for h, g in zip(hours, grids) if h.start not in b.peak_free and h.length), default=0.0)
+    return max(0.0, top - (b.peak_kw or 0.0)) * b.peak_price
+
+
+def _plan_battery(hours: list[Hour], soc_now: float, b: Battery, end_value: float | None, step_pct: float | None,
+                  cap: float | None) -> tuple[Plan, float]:
+    """One plan, and what it really costs in all (the end value and the power tariff's peak paid once included).
+    cap: the power tariff's peak held here - buying above it in a slot is steered away from (not counted as the bill)."""
     if step_pct is None:
         # Small enough that one step is less than the house uses in a slot - else a quarter hour where the house
         # takes 0.2 kWh can't use the battery at all (one 2 % step of 13 kWh is 0.26 kWh). A big battery takes 1 %
@@ -276,6 +346,12 @@ def plan_battery(hours: list[Hour], soc_now: float, b: Battery, end_value: float
     kwh = lambda pct: pct / 100 * b.capacity_kwh  # noqa: E731
     if end_value is None:
         end_value = median(h.price for h in hours) * eff  # what a kWh left over will be worth later
+    req = target_levels(hours, b.targets, b.at, b.max_charge_kw * eff / b.capacity_kwh * 100 * 0.8 if b.capacity_kwh else None,
+                        b.grid_max_soc)
+    # A target between two levels (95 % with 2 % steps from 10 %) is a level of its own - else only 94 % is reached
+    extra = sorted({round(v, 4) for v in req.values() if b.min_soc < v < b.max_soc} - set(levels))
+    if extra:
+        levels = sorted(set(levels) | set(extra))
     n, m = len(hours), len(levels)
     INF = float("inf")
     pct_step = step_pct / 100 * b.capacity_kwh  # kWh between two levels
@@ -286,18 +362,18 @@ def plan_battery(hours: list[Hour], soc_now: float, b: Battery, end_value: float
     forced = [b.force.get(h.start.strftime("%Y-%m-%dT%H")) for h in hours]
     push = 5 * max(1.0, max(abs(h.price) for h in hours))
     best = [[INF] * m for _ in range(n + 1)]
-    choice: list[list[tuple[int, str, float, float]]] = [[(0, "hold", 0.0, 0.0)] * m for _ in range(n)]
-    req = target_levels(hours, b.targets, b.at)
+    choice: list[list[tuple[int, str, float, float, float]]] = [[(0, "hold", 0.0, 0.0, 0.0)] * m for _ in range(n)]
     pen = TARGET_PENALTY * max(1.0, max(h.price for h in hours))
     for j, lv in enumerate(levels):
         best[n][j] = -(kwh(lv) - kwh(b.min_soc)) * end_value + max(0.0, req.get(n, 0.0) - lv) * pen
     for i in range(n - 1, -1, -1):
         h = hours[i]
         # Only the levels the battery can reach in this slot (a quarter of an hour moves it a quarter as far).
-        up = int(b.max_charge_kw * h.length * eff / pct_step) + 2
-        down = int(b.max_discharge_kw * h.length / pct_step) + 2
+        # By the level's value, not its place: a target's own level between two steps doesn't shorten the reach.
+        up = (int(b.max_charge_kw * h.length * eff / pct_step) + 2) * step_pct
+        down = (int(b.max_discharge_kw * h.length / pct_step) + 2) * step_pct
         for j, lv in enumerate(levels):
-            for k in range(max(0, j - down), min(m, j + up + 1)):
+            for k in range(bisect.bisect_left(levels, lv - down - 1e-9), bisect.bisect_right(levels, lv + up + 1e-9)):
                 nxt = levels[k]
                 delta = kwh(nxt) - kwh(lv)  # + stored, - taken out (energy in the battery)
                 if forced[i] == "hold" and k != j or forced[i] == "charge" and delta < 0 or forced[i] == "sell" and delta > 0:
@@ -328,17 +404,10 @@ def plan_battery(hours: list[Hour], soc_now: float, b: Battery, end_value: float
                     if b.ac_kw is not None and out + sun_ac > b.ac_kw * h.length + 1e-9:
                         continue  # never more out than the inverter can turn into AC
                     need = max(0.0, h.house - h.sun)
-                    action = "discharge"
-                    if out > need + 1e-9:
-                        if forced[i] == "sell" or b.export and h.sell > 0 and h.start not in b.no_export and h.sell >= refill - 1e-9:
-                            action = "export"  # sells what the house doesn't use
-                        elif need <= 0 or (kwh(lv) - kwh(levels[k + 1])) * eff >= need - 1e-9:
-                            continue  # no exporting from the battery (a smaller step already covers the house)
-                        else:
-                            # The step that just covers the house: it covers it, no more. Only the smallest step was
-                            # allowed before - so an hour where the house takes 1.8 kWh and one 2 % step gives 0.9
-                            # bought the rest from the grid in the plan, while the battery really covers it all.
-                            out = need
+                    if not (out > need + 1e-9 and (forced[i] == "sell" or b.export and h.sell > 0 and h.start not in b.no_export
+                                                   and h.sell >= refill - 1e-9)):
+                        continue  # covering the house is weighed below, the way the inverter really does it
+                    action = "export"  # sells what the house doesn't use
                     grid = h.house - h.sun - out
                     if action == "export" and b.export_limit_kw is not None and -grid > b.export_limit_kw * h.length + 1e-9:
                         continue  # more than may go out on the grid
@@ -354,8 +423,11 @@ def plan_battery(hours: list[Hour], soc_now: float, b: Battery, end_value: float
                 else:
                     cost = grid * h.price if grid > 0 else grid * h.sell
                 cost += abs(delta) * b.wear  # every kWh in or out wears the battery: a move must pay for that too
-                if b.peak_kw is not None and b.peak_price and h.start not in b.peak_free and grid / h.length > b.peak_kw:
-                    cost += (grid / h.length - b.peak_kw) * b.peak_price  # a new peak raises the month's power tariff
+                # The peak held (power tariff): buying above it is steered away from - priced as a kW over it in every
+                # such slot. Only steering: the bill's peak is paid once, after (_peak_cost).
+                soft = 0.0
+                if cap is not None and b.peak_price and h.start not in b.peak_free and grid / h.length > cap:
+                    soft = (grid / h.length - cap) * b.peak_price
                 # Equal prices (a night tariff): charge in the first slots, not the last - a battery that slows down
                 # near full, or a slot the supplier moves, then still leaves it full. Far too small to change a choice
                 # where prices differ (at most 0.0002 per kWh over two days of quarter hours).
@@ -375,29 +447,72 @@ def plan_battery(hours: list[Hour], soc_now: float, b: Battery, end_value: float
                     # it costs nothing, so it is never a reason to buy dear power to fill it again.
                     below = min(kwh(lv), kwh(b.soft_soc)) - kwh(nxt)
                     early += below * max(0.0, h.price) * SOFT_WEIGHT
-                total = cost + early + best[i + 1][k]
+                total = cost + soft + early + best[i + 1][k]
                 if total < best[i][j] - 1e-12:
                     best[i][j] = total
-                    choice[i][j] = (k, action, grid, cost)
+                    choice[i][j] = (k, action, grid, cost, soft)
+            # Covering the house from the battery, as the inverter really does it: once it discharges it covers ALL of
+            # the house, until the battery is at its floor or at its full power - it can't give a little and buy the
+            # rest. The plan took any step before: a step of 0.1 kWh in many day slots where the house took 0.25, so
+            # the battery really ran empty before the dear evening it was meant for. The level after it lies between
+            # two of the plan's levels: it is valued between them (in proportion), so rounding never makes energy for
+            # nothing; the plan carries on from the nearest (it is made again with the real level soon anyway).
+            if forced[i] not in ("hold", "charge") and h.start not in b.no_discharge and b.capacity_kwh > 0:
+                need = max(0.0, h.house - h.sun)
+                sun_ac = max(0.0, h.sun) if b.ac_sun else 0.0
+                most = b.max_discharge_kw * h.length * eff
+                if b.ac_kw is not None:
+                    most = min(most, b.ac_kw * h.length - sun_ac)
+                take = max(0.0, min(need, (kwh(lv) - kwh(b.min_soc)) * eff, most))
+                if take > 1e-9:
+                    after = kwh(lv) - take / eff
+                    pa = after / b.capacity_kwh * 100
+                    k = bisect.bisect_left(levels, pa)
+                    if k >= m or k > 0 and abs(kwh(levels[k - 1]) - after) <= abs(kwh(levels[k]) - after):
+                        k -= 1
+                    grid = h.house - h.sun - take
+                    cost = grid * h.price + take / eff * b.wear
+                    soft = 0.0
+                    if cap is not None and b.peak_price and h.start not in b.peak_free and grid / h.length > cap:
+                        soft = (grid / h.length - cap) * b.peak_price
+                    # what the rest is worth from there: between its two neighbouring levels, in proportion
+                    lo = min(max(0, bisect.bisect_right(levels, pa) - 1), m - 2) if m > 1 else 0
+                    w = 0.0 if m < 2 else min(1.0, max(0.0, (pa - levels[lo]) / (levels[lo + 1] - levels[lo])))
+                    ahead = best[i + 1][lo] if w <= 0 else (1 - w) * best[i + 1][lo] + w * best[i + 1][lo + 1]
+                    keep = 0.0
+                    if after < kwh(b.soft_soc) - 1e-9:  # the soft floor here too (see above): not counted on
+                        keep = (min(kwh(lv), kwh(b.soft_soc)) - after) * max(0.0, h.price) * SOFT_WEIGHT
+                    total = cost + soft + keep + ahead
+                    if total <= best[i][j] + 1e-9:  # a tie: use it now (the battery's worth later is a guess)
+                        best[i][j] = total
+                        choice[i][j] = (k, "discharge", grid, cost, soft)
         if i in req and i > 0:
             for j, lv in enumerate(levels):
                 if lv < req[i]:
                     best[i][j] += (req[i] - lv) * pen  # short of what the user wants at this time
     j = min(range(m), key=lambda x: abs(levels[x] - soc_now))
+    total = best[0][j]
     plan = Plan()
+    grids, bases, steered = [], [], 0.0
     for i, h in enumerate(hours):
-        k, action, grid, cost = choice[i][j]
+        k, action, grid, cost, soft = choice[i][j]
         plan.steps.append(Step(h.start, action, levels[j], levels[k], round(grid, 3), round(cost, 3)))
         plan.cost += cost
+        steered += soft
+        grids.append(grid)
         base = h.house - h.sun
         if base < 0 and b.export_limit_kw is not None:
             base = max(base, -b.export_limit_kw * h.length)  # without a battery the sun over the limit is lost too
         plan.cost_without += base * h.price if base > 0 else base * h.sell
-        if b.peak_kw is not None and b.peak_price and h.start not in b.peak_free and base / h.length > b.peak_kw:
-            plan.cost_without += (base / h.length - b.peak_kw) * b.peak_price
+        bases.append(base)
         j = k
+    peak = 0.0
+    if b.peak_kw is not None and b.peak_price:
+        peak = _peak_cost(hours, grids, b)
+        plan.cost += peak
+        plan.cost_without += _peak_cost(hours, bases, b)
     plan.cost, plan.cost_without = round(plan.cost, 2), round(plan.cost_without, 2)
-    return plan
+    return plan, total - steered + peak
 
 
 def inverter_limits(min_soc: float, grid_max: float, low: float | None, high: float | None) -> tuple[float, float, float]:
@@ -468,6 +583,25 @@ def battery_targets(s: dict[str, Any]) -> tuple:
     return tuple(out)
 
 
+def once_targets(s: dict[str, Any], now: datetime) -> tuple:
+    """"Charge to X % by then" from an automation (the charge_to action): (datetime, soc) still to come."""
+    out = []
+    for t in s.get("battery_once") or []:
+        try:
+            at, soc = datetime.fromisoformat(str(t.get("at"))), float(t.get("soc"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if at.tzinfo and at > now and 0 < soc <= 100:
+            out.append((at, soc))
+    return tuple(out)
+
+
+def add_once(items: list | None, soc: float, at: datetime, now: datetime) -> list:
+    """The one-off targets with a new one: those passed are dropped, one at the same time replaced, five at most."""
+    keep = [x for x in once_targets({"battery_once": items}, now) if x[0].timestamp() != at.timestamp()] + [(at, soc)]
+    return [{"at": a.isoformat(), "soc": round(v, 1)} for a, v in sorted(keep)[:5]]
+
+
 # ---------- car plan ----------
 
 def car_load(hours: list[Hour], planned: set | frozenset, kw: float, now_w: float, need_kwh: float,
@@ -508,8 +642,13 @@ def plan_car(hours: list[Hour], need_kwh: float, charger_kw: float, ready: datet
     until = ready or now + timedelta(hours=24)
     usable = [h for h in live if h.start < until and h.start not in (skip or set()) and not pin(h)
               and (not solar_only or h.sun - h.house >= charger_kw * h.length * 0.5)]
-    # A surplus slot costs what the energy would have been sold for; others their price.
-    ranked = sorted(usable, key=lambda h: h.sell if h.sun - h.house >= charger_kw * h.length * 0.7 else h.price)
+    # What a kWh in the slot really costs: the share the sun's surplus covers at what it would have sold for, the rest
+    # bought at the price (a slot 70 % sun was counted as all sun - and chosen over a cheaper grid slot).
+    def cost(h: Hour) -> float:
+        share = min(1.0, max(0.0, (h.sun - h.house) / (charger_kw * h.length))) if h.length else 0.0
+        return share * h.sell + (1 - share) * h.price
+
+    ranked = sorted(usable, key=cost)
     for h in ranked:
         if got >= need_kwh:
             break
@@ -600,7 +739,10 @@ class Engine:
         self.batt_learn = BatteryLearner(self.learning.state)
         from .acsteps import AcSteps
 
-        self.ac_steps = AcSteps(self.learning.state)  # the real round trip, from the grid (shown, not used yet)
+        self.ac_steps = AcSteps(self.learning.state)  # the real round trip, from the grid (shown, and leaned on)
+        from .battcount import BatteryCounters
+
+        self.batt_counters = BatteryCounters(self.learning.state)  # the battery's own kWh counters (battcount.py)
         from .checks import GridPeak
 
         self.grid_peak = GridPeak(self.learning.state)  # the most the house has really bought
@@ -748,7 +890,11 @@ class Engine:
         from . import storm as _storm
 
         storm_at = _storm.targets(getattr(self, "storm", None), s) if s.get("storm") else ()
-        grid_max = max([self.grid_max_soc(kind)] + [t[2] for t in targets] + [x[1] for x in storm_at])  # a target may go past the limit
+        now_tz = datetime.now(self.tz)
+        once = once_targets(s, now_tz)  # "charge to X % by then" (the charge_to action, from an automation)
+        grid_max = max([self.grid_max_soc(kind)] + [t[2] for t in targets] + [x[1] for x in storm_at]  # a target may go past the limit
+                       + [x[1] for x in once if x[0] <= now_tz + timedelta(hours=36)])  # (one days off: not yet - else it fills up now)
+        storm_at = tuple(storm_at) + once
         # The inverter's own SoC limits (a Kostal's minimum and maximum): the battery won't go past them, so neither does the plan.
         try:
             low, high = ctl.soc_limits()
@@ -762,7 +908,9 @@ class Engine:
             min_soc=min_soc, max_soc=max_soc, grid_charge=grid, import_limit_kw=float(s["import_limit_kw"]) if s.get("import_limit_kw") else None,
             quiet=frozenset(self.quiet_hours("battery")),
             # the type's (or what other batteries like it on this inverter give), until it has seen the real one
-            efficiency=self.batt_learn.efficiency(self._shared_eff(kind) or TYPES[kind]["eff"]),
+            # Then the round trip measured on the grid, leaning in as the jumps come (acsteps.py) - only with a real
+            # grid meter: a grid worked out from the others jumps by exactly what the battery does
+            efficiency=self._efficiency(kind),
             export=self.can_export(),
             wear=self.wear(cap),
             export_limit_kw=float(s["export_limit_kw"]) if s.get("export_limit_kw") else self.export_cap.kw(),
@@ -776,6 +924,23 @@ class Engine:
             soft_soc=self.soft_floor(min_soc),
             ac_sun=not more and bool(ctl and hasattr(ctl, "sun_through_ac") and ctl.sun_through_ac()),
         )
+
+    def _used_eff(self) -> float | None:
+        try:
+            return round(self._efficiency(self.battery_type()["type"]), 3)
+        except Exception:  # noqa: BLE001 - only shown
+            return None
+
+    def _efficiency(self, kind: str) -> float:
+        from .batterytype import TYPES
+
+        base = self.batt_learn.efficiency(self._shared_eff(kind) or TYPES[kind]["eff"])
+        if not self.ov.role("grid_power") or not hasattr(self, "ac_steps"):
+            return base
+        try:
+            return self.ac_steps.blended(base, self.batt_learn._medians())
+        except Exception:  # noqa: BLE001 - never in the way of a plan
+            return base
 
     def inverter_ac_kw(self, ctl: Any) -> float | None:
         """The inverter's AC power where it can be read (a rated-power sensor of its integration, or its model's
@@ -1093,7 +1258,7 @@ class Engine:
             except Exception:  # noqa: BLE001 - the profile is used instead
                 _LOGGER.warning("House model failed", exc_info=True)
         if self.ov.role_all("pv_power") and self.weather and self.weather.hours:
-            pv = await self._hourly_sum(self.ov.role_all("pv_power"), 60)
+            pv = self.learning.unlimited(await self._hourly_sum(self.ov.role_all("pv_power"), 60))  # not the held-back hours
             self.solar_factors = learn_solar(pv, self.weather)
             try:
                 self.solar_model.train(pv, self.weather)
@@ -1244,6 +1409,23 @@ class Engine:
         """Seconds without internet (the weather and prices couldn't be fetched), or None."""
         t = getattr(self, "net_down_since", None)
         return time.time() - t if t else None
+
+    async def refresh_counters(self) -> None:
+        """Which kWh counters the battery has: the Energy dashboard's battery first, then its inverter's own."""
+        from .battcount import candidates
+
+        try:
+            prefs = await self.ha.command({"type": "energy/get_prefs"})
+        except Exception:  # noqa: BLE001
+            prefs = {}
+        bats = [x for x in (prefs or {}).get("energy_sources") or [] if x.get("type") == "battery"]
+        ctl = getattr(self.ov, "controller", None)
+        reg = list((getattr(ctl, "_ent_reg", None) or {}).values())
+        try:
+            found = candidates(reg, self.ha.states, self.ov.role("battery_soc"), bats[0] if len(bats) == 1 else None)
+        except Exception:  # noqa: BLE001
+            return
+        self.batt_counters.use(found)
 
     async def refresh_ha_solar(self) -> None:
         """The solar forecasts set up in Home Assistant's Energy dashboard (Forecast.Solar, Open-Meteo, Solcast …),
@@ -1540,7 +1722,9 @@ class Engine:
 
         return {"house": self.mixer.info("house"), "sun": self.mixer.info("sun"), "price": self.mixer.info("price"),
                 "battery": self.batt_learn.info(0.92), "car": self.habits.info(),
+                "used_eff": self._used_eff(),  # what the plan really uses (the measured one leaned in)
                 "ac": self.ac_steps.info(self.batt_learn._medians()),
+                "counters": self.batt_counters.info(),  # the battery's own kWh counters and whether they're trusted
                 "curve": self._curve_info(),
                 "common": self._common_info(common),
                 "sky": self.sky.info(self.home()),
@@ -1573,6 +1757,7 @@ class Engine:
                 h.setdefault("price", 0.0)  # no grid, no prices: the battery and the generator are all there is
         rows = [h for h in plan["hours"] if "price" in h and datetime.fromisoformat(h["t"]) >= start]
         if not rows:
+            self.result = None  # no prices: the last plan isn't kept - the battery isn't left in its old orders
             return None
         times = [datetime.fromisoformat(h["t"]) for h in rows]
         from .blend import Mixer
@@ -1602,7 +1787,10 @@ class Engine:
         self.sun_now = (times[0], sun[0]) if times else None
         sun = _sky.adjust(self.sky.fresh(), self.home(), times, sun, now, self.weather)
         end_f, margin = L.plan_settings()
-        hours = [Hour(t, r["price"], self.sell_at(sells, t, sell), house[i] + (margin if dear is not None and r["price"] >= dear else 0.0), sun[i])
+        # Guessed prices (tomorrow's, before the market publishes them) only look ahead: never dearer than the dearest
+        # known one - so a guess alone never keeps the battery from covering this evening.
+        plan_prices = known_first(rows)
+        hours = [Hour(t, plan_prices[i], self.sell_at(sells, t, sell), house[i] + (margin if dear is not None and r["price"] >= dear else 0.0), sun[i])
                  for i, (t, r) in enumerate(zip(times, rows))]
         L.expect([{"t": times[0].isoformat(), "house": house[0], "sun": hours[0].sun, "price": rows[0]["price"], "cloud": clouds[0],
                    "house_s": simple[0], "house_m": ml[0], "house_c": common[0], "sun_s": sun_simple[0], "sun_m": sun_ml.get(times[0]),
@@ -1636,6 +1824,11 @@ class Engine:
             self.notes.append("power_down")
         if _pd.apply_free(hours, now, self.ha.states):
             self.notes.append("power_up")
+        # Axle Energy grid events (UK): paid export - the battery is full for it; Axle runs it meanwhile (axle.py).
+        from . import axle as _axle
+
+        if (ev := _axle.apply(hours, now, self.ha.states)):
+            self.notes.append("axle_import" if ev["kind"] == "import" else "axle")
         slot_min = round(hours[0].length * 60) if hours else 60
         self.now_slot = {"price": hours[0].price, "sell": hours[0].sell, "sun_f": hours[0].sun, "house_f": hours[0].house} if hours else {}
         f = self.ov.flow()
@@ -1716,7 +1909,8 @@ class Engine:
                 skip = {datetime.fromisoformat(x["t"]) for x in result["battery"]["steps"] if x["action"] == "charge_sun"}
             car_plan = self._car(hours, now, f, skip)
         if car_plan:
-            result["car"] = {"hours": car_plan["hours"], "need_kwh": car_plan["need"], "slot_min": slot_min}
+            result["car"] = {"hours": car_plan["hours"], "need_kwh": car_plan["need"], "slot_min": slot_min,
+                             **{k: car_plan[k] for k in ("short_kwh", "ready") if k in car_plan}}
         result["cars"] = self._more_cars(hours, now, f, car_plan, slot_min)
         try:
             result["things"] = self._things(hours, now, result, car_plan)
@@ -1795,7 +1989,8 @@ class Engine:
                 chosen = None
         if chosen is None:
             chosen = plan_car(hours, max(0.0, need), kw, ready, now, solar_only=st.get("ev_mode") == "solar", skip=skip, pins=pins)
-        return {"hours": [t.isoformat() for t in chosen], "set": set(chosen), "need": round(max(0.0, need), 1)}
+        return {"hours": [t.isoformat() for t in chosen], "set": set(chosen), "need": round(max(0.0, need), 1),
+                **shortfall(hours, chosen, kw, need, None if ev.get("manual") else ready, now)}
 
     def _ghost_plans(self, hours: list[Hour], now: datetime, f: dict[str, Any], slot_min: int) -> None:
         """A charger in shadow, just plugged in: the charge Energy Pilot would make, kept for comparison."""
@@ -1849,16 +2044,38 @@ class Engine:
             for t in car_plan["set"]:
                 load[t] = load.get(t, 0.0) + car_kw(self)
         quiet = self.quiet_hours("car")
-        out = []
-        for i, (c, now_c) in enumerate(zip(more, f.get("cars") or [{}] * len(more))):
+        cars = list(zip(more, f.get("cars") or [{}] * len(more)))
+        out: list[dict[str, Any] | None] = [None] * len(cars)
+
+        def wants(c: dict[str, Any], now_c: dict[str, Any]) -> tuple[float, float, datetime | None]:
+            kw = float(c.get("charger_kw") or 7.4)
+            need = chargers.need(c, now_c)
+            if c.get("now"):
+                return kw, need, now + timedelta(hours=need / kw + 0.25)  # charge now: straight away, whatever the price
+            return kw, need, chargers.ready_at(c, now)
+
+        def order(i: int) -> tuple:
+            """Who gets the fuse's headroom first: a car with hours the user pinned to charge (those are used
+            whatever comes), then cars that must be ready by a time - the one with least time to spare first - then
+            the rest as listed."""
+            c, now_c = cars[i]
+            if not now_c.get("plug"):
+                return (3, 0.0, i)
+            pinned = any(v == "charge" for v in car_pins(st, f"car{i + 2}").values())
+            kw, need, ready = wants(c, now_c)
+            if pinned:
+                return (0, 0.0, i)
+            if not ready:
+                return (2, 0.0, i)
+            return (1, (ready - now).total_seconds() / 3600 - need / kw, i)
+
+        for i in sorted(range(len(cars)), key=order):
+            c, now_c = cars[i]
             kw = float(c.get("charger_kw") or 7.4)
             entry = {"name": c.get("name") or "", "plug": bool(now_c.get("plug")), "hours": [], "need_kwh": 0.0, "slot_min": slot_min}
+            out[i] = entry
             if now_c.get("plug"):
-                need = chargers.need(c, now_c)
-                if c.get("now"):
-                    ready = now + timedelta(hours=need / kw + 0.25)  # charge now: straight away, whatever the price
-                else:
-                    ready = chargers.ready_at(c, now)
+                kw, need, ready = wants(c, now_c)
                 skip = {h.start for h in hours if h.start.hour in quiet}
                 if limit is not None:  # never more than the main fuse: house + the other cars + this one
                     skip |= {h.start for h in hours if h.house / h.length + load.get(h.start, 0.0) + kw > limit + 1e-9}
@@ -1866,9 +2083,8 @@ class Engine:
                                   pins=car_pins(st, f"car{i + 2}"))
                 for t in chosen:
                     load[t] = load.get(t, 0.0) + kw
-                entry.update(hours=[t.isoformat() for t in chosen], need_kwh=round(need, 1))
-            out.append(entry)
-        return out
+                entry.update(hours=[t.isoformat() for t in chosen], need_kwh=round(need, 1), **shortfall(hours, chosen, kw, need, None if c.get("now") else ready, now))
+        return [e for e in out if e is not None]
 
     def _compare(self) -> None:
         """How often the engine agrees with the system that controls today (when there is one)."""

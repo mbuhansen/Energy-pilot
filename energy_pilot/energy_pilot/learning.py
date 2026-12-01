@@ -22,6 +22,7 @@ from pathlib import Path
 from statistics import mean
 from typing import Any
 
+from . import safefile
 from .engine import Battery, Hour, plan_battery
 
 _LOGGER = logging.getLogger(__name__)
@@ -37,7 +38,7 @@ class Learning:
         self.state: dict[str, Any] = {"solar_bias": {"cloudy": 1.0, "clear": 1.0}, "house_margin": 0.0, "end_factor": 1.0,
                                       "reports": [], "reviewed": None}
         try:
-            self.state.update(json.loads(self.file.read_text()))
+            self.state.update(safefile.read_json(self.file))
         except (OSError, ValueError):
             pass
         old_learn = self.state.get("end_learn")
@@ -57,7 +58,7 @@ class Learning:
         self.tune_on: Any = None  # () -> bool: the nightly test of its own settings (tune.py) is switched on
 
     def save(self) -> None:
-        self.file.write_text(json.dumps(self.state, indent=1, default=str))
+        safefile.write_json(self.file, self.state, backup=True, indent=1, default=str)
 
     # ---------- what the engine uses ----------
 
@@ -143,6 +144,8 @@ class Learning:
             report["house_error"] = round(mean(h_err), 3)
             margin = sorted(h_err)[int(len(h_err) * 0.7)] if len(h_err) > 3 else mean(h_err)
             self.state["house_margin"] = round(0.8 * self.margin + 0.2 * margin, 3)
+        # Hours the sun was held back (selling stopped, the export limit reached): what came is no measure of the sun.
+        real_pv, pv = pv, self.unlimited(pv)
         for kind in ("cloudy", "clear"):
             pairs = [(exp[h]["sun"], pv[h]) for h in exp if h in pv and (exp[h].get("sun") or 0) > 0.2
                      and ((exp[h].get("cloud") or 0) >= 60) == (kind == "cloudy")]
@@ -155,12 +158,13 @@ class Learning:
         # The day's sun against what was foreseen (whole days) - its poor days give a forecast without Solcast's "poor
         # day" (pv_estimate10) a poor day of its own (sun_low), as Predbat weighs its PV10 case.
         f_day = sum((exp[h].get("sun") or 0) for h in exp if h in pv)
-        if f_day >= 1.0:
+        if f_day >= 1.0 and len(pv) == len(real_pv):  # a day held back in some hours isn't one of the sun's poor days
             ratios = (self.state.get("sun_days") or []) + [round(min(2.0, sum(pv[h] for h in exp if h in pv) / f_day), 3)]
             self.state["sun_days"] = ratios[-30:]
         # The panels' shape: the spread over clear hours, and the clear days for which way they face. Never stops the review.
         if pv:
             self._panels(exp, pv, key, day)
+        pv = real_pv  # what really came, for the rest (the day replayed, plan against real)
         # What would each end value have cost, planning yesterday with the real numbers?
         hours = [Hour(datetime.fromisoformat(h + ":00:00").replace(tzinfo=day.tzinfo), prices[h], 0.0, house[h], pv.get(h, 0.0))
                  for h in sorted(house) if h in prices]
@@ -181,9 +185,13 @@ class Learning:
             best = min(costs, key=lambda f: (round(costs[f], 2), abs(f - 1.0)))
             self.state["end_factor"] = round(0.75 * self.end_factor + 0.25 * best, 3)
             p = plan_battery(hours, soc_start, battery, end_value=base * self.end_factor)
-            report.update(saving=p.saving, cost=p.cost, cost_without=p.cost_without, best_factor=best)
+            # What the battery holds more (or less) at the end of the day counts at what refilling it costs: power
+            # bought for tomorrow isn't lost (a day ending at 30 % from 8 % showed a saving below nothing)
+            end = p.steps[-1].soc_end if p.steps else soc_start
+            stored = round((end - soc_start) / 100 * battery.capacity_kwh * base, 2)
+            report.update(saving=round(p.saving + stored, 2), stored=stored, cost=p.cost, cost_without=p.cost_without, best_factor=best)
         # Both ways of forecasting, each against what really happened (for the blend).
-        for kind, real in (("house", house), ("sun", pv)):
+        for kind, real in (("house", house), ("sun", self.unlimited(pv))):
             for way, col in (("simple", f"{kind}_s"), ("ml", f"{kind}_m")) + ((("common", "house_c"),) if kind == "house" else ()):
                 pairs = [(exp[h][col], real[h]) for h in exp if h in real and exp[h].get(col) is not None
                          and (kind == "house" or (exp[h].get("sun_s") or 0) > 0.05 or real[h] > 0.05)]
@@ -223,6 +231,27 @@ class Learning:
         from . import tune
 
         return tune.info(self.state, self.tuned())
+
+    LIMITED_DAYS = 70  # as far back as the solar models learn
+
+    def mark_limited(self, when: datetime) -> None:
+        """This hour the sun was held back - selling stopped (curtail.py) or the export limit reached: the solar models
+        don't learn from it (a sunny hour cut to the limit looked like a cloudy one, and the forecast sank)."""
+        lim = self.state.setdefault("limited", {})
+        key = when.strftime("%Y-%m-%dT%H")
+        if key not in lim:
+            lim[key] = 1
+            cut = (when - timedelta(days=self.LIMITED_DAYS)).strftime("%Y-%m-%dT%H")
+            for k in [k for k in lim if k < cut]:
+                lim.pop(k)
+
+    def unlimited(self, pv: dict[Any, float]) -> dict[Any, float]:
+        """The production hours the sun wasn't held back in (keys "YYYY-MM-DDTHH" or datetimes)."""
+        lim = self.state.get("limited") or {}
+        if not lim:
+            return pv
+        key = lambda k: k.strftime("%Y-%m-%dT%H") if isinstance(k, datetime) else str(k)[:13]  # noqa: E731
+        return {k: v for k, v in pv.items() if key(k) not in lim}
 
     def _trim(self, day: datetime) -> None:
         """Keep two weeks of expectations."""

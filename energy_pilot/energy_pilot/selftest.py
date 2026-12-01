@@ -94,6 +94,10 @@ def _expect_car(step: str, f: dict[str, Any], base: dict[str, Any]) -> bool | No
     return ev < 200  # stop
 
 
+CAR_FULL = 98        # a car this full isn't tested: it takes no power
+CAR_FULL_AFTER = 80  # no reaction at this level: the car's own charge limit, not the charger
+
+
 class SelfTest:
     def __init__(self, controller: Any, overview: Any) -> None:
         self.ctl, self.ov = controller, overview
@@ -115,7 +119,23 @@ class SelfTest:
         s["can"] = self.can()
         s["fixes"] = self.fixes_list()
         s["report_url"] = self.report_url() if s.get("results") else None
+        s["share"] = self.share_info(s)
         return s
+
+    def share_info(self, s: dict[str, Any]) -> dict[str, Any] | None:
+        """An own profile ("Chosen by you") that passed normal, hold and charge on the real system: it may be shared
+        with one tap (profileshare.py). None: nothing to offer."""
+        from . import profileshare
+
+        if s.get("running") or self.ctl.profile_key("battery") != "custom" or not profileshare.passed(s.get("results") or []):
+            return None
+        custom = self.ov.settings.get("custom_profile") or {}
+        if not all(custom.get(i) for i in profileshare.NEEDED):
+            return None
+        if s.get("profile_sig") != profileshare.signature(custom):
+            return None  # changed since the test: test it again first
+        return {"shared": self.ov.settings.get("profile_shared") == profileshare.signature(custom),
+                "model": str(getattr(self.ctl, "model", "") or "") or None}
 
     def can(self) -> dict[str, Any]:
         """What can be tested now - and why not."""
@@ -144,7 +164,11 @@ class SelfTest:
         if not parts:
             return False
         self._stop = False
-        self._save(parts=parts, results=[], step=None, started=time.time(), finished=None, restored=None, stopped=False)
+        from . import profileshare
+
+        custom = self.ov.settings.get("custom_profile") or {}  # the own profile as tested (sharing: not a later change)
+        self._save(parts=parts, results=[], step=None, started=time.time(), finished=None, restored=None, stopped=False,
+                   profile_sig=profileshare.signature(custom) if self.ctl.profile_key("battery") == "custom" else None)
         self._task = asyncio.create_task(self._run(parts))
         return True
 
@@ -192,6 +216,7 @@ class SelfTest:
         self.ctl.testing = set(parts)
         try:
             snap = self._snapshot(parts)
+            snap.update(await self._reg_snapshot(parts))
             self._mem = snap  # kept here too: put back even if the file can't hold it
             self._save(saved=snap)
             if snap and self.state.get("saved") != snap:
@@ -249,10 +274,42 @@ class SelfTest:
                     out[e] = v
         return out
 
+    async def _reg_snapshot(self, parts: list[str]) -> dict[str, str]:
+        """The registers the test may write straight to the inverter (a Sofar ME's timed program), read now - put back
+        afterwards like the entities. Keys: "reg:<field>:<device>:<address>"."""
+        regs = self.ctl.regs_for("battery") if "battery" in parts and hasattr(self.ctl, "regs_for") else None
+        if not regs or not regs.get("device"):
+            return {}
+        try:
+            pool = self.ctl._pool("battery")
+            addrs = sorted({c["addr"] for pat, c in regs["controls"].items() if not _adapters()._find(pat, pool)})
+            raw = await self.ctl._read_now(regs["device"], addrs) if addrs else {}
+        except Exception:  # noqa: BLE001
+            raw = {}
+        if addrs and set(raw) != set(addrs):
+            # never write what couldn't be put back
+            raise RuntimeError("the inverter's registers could not be read - nothing is tried")
+        field = regs.get("field") or "address"
+        return {f"reg:{field}:{regs['device']}:{a}": str(w) for a, w in raw.items()}
+
     @staticmethod
     def _restore_calls(saved: dict[str, str]) -> list[dict[str, Any]]:
         calls = []
+        regs = sorted(((k.split(":", 3), v) for k, v in saved.items() if k.startswith("reg:")), key=lambda x: int(x[0][3]))
+        addrs = [int(r[3]) for r, _ in regs]
+        if regs and addrs == list(range(addrs[0], addrs[0] + len(addrs))) and len({r[2] for r, _ in regs}) == 1:
+            # one run of registers (a Sofar ME's timed program): back in one write, the way it takes them (control._send
+            # writes it register by register, the mode last, if the inverter refuses that)
+            (_r, field, dev, _a) = regs[0][0]
+            calls.append({"domain": "solarman", "service": "write_multiple_registers",
+                          "data": {"device": dev, field: addrs[0], "values": [int(v) for _, v in regs]}})
+        else:
+            for (_r, field, dev, addr), v in regs[1:] + regs[:1]:  # the first register (a mode) last
+                calls.append({"domain": "solarman", "service": "write_multiple_registers",
+                              "data": {"device": dev, field: int(addr), "values": [int(v)]}})
         for e, v in saved.items():
+            if e.startswith("reg:"):
+                continue
             d = e.split(".")[0]
             if d == "select":
                 calls.append({"domain": "select", "service": "select_option", "data": {"entity_id": e, "option": v}})
@@ -276,8 +333,10 @@ class SelfTest:
         left = [c["data"]["entity_id"] for c in calls if self.ctl._matches(c) is False]
         # What is offline now (the charger's integration gone) goes back by itself once it returns (retry_pending).
         pending = {e: saved[e] for e in left if self._offline(e)}
+        regs_left = [{"entity": f"register 0x{int(k.split(':')[3]):04X}", "value": v} for k, v in saved.items()
+                     if k.startswith("reg:") and str(result).startswith("failed")]  # said, never silently dropped
         self._mem = {}
-        self._save(saved={}, restored={"result": result, "left": [{"entity": e, "value": saved[e]} for e in left],
+        self._save(saved={}, restored={"result": result, "left": [{"entity": e, "value": saved[e]} for e in left] + regs_left,
                                        "pending": pending or None, "pending_since": time.time() if pending else None})
 
     async def retry_pending(self) -> None:
@@ -336,16 +395,28 @@ class SelfTest:
             n = len((getattr(self.ctl, "entities", None) or {}).get(part) or [])
             self._result(part, intent, "failed", why="no_controls", offline=f"{plat}:{n}"[:50])
             return
+        # Offline before anything was sent: only then is "offline" the reason - a control that drops away after a
+        # write that went through (a charger's switch only there while it charges) keeps the real reason.
+        before = {c["data"]["entity_id"] for c in calls if isinstance((c.get("data") or {}).get("entity_id"), str)
+                  and self._offline(c["data"]["entity_id"])}
         sent = await self.ctl._send(calls, force=True)
-        await self._wake(part, intent)
-        ok, f = await self._watch(check, wait_s, base)
+        split = {"writes": "one_by_one"} if getattr(self.ctl, "last_split", False) is True else {}
+        # A register write the inverter refused: failed, whatever the battery happens to be doing (a hold "passed" on a
+        # battery that was resting anyway - #79)
+        reg_refused = str(sent).startswith("failed: solarman.") or (
+            sent == "not_confirmed" and all(c.get("domain") == "solarman" for c in calls))  # read back twice: not taken
+        if reg_refused:
+            ok, f = False, self.ov.flow() or {}
+        else:
+            await self._wake(part, intent)
+            ok, f = await self._watch(check, wait_s, base)
         if ok:
-            self._result(part, intent, "ok")
+            self._result(part, intent, "ok", **split)
             return
         if self._stop:
             return
         # Not right: try the control's other options, one at a time.
-        for c, opt in self._alternatives(calls):
+        for c, opt in ([] if reg_refused else self._alternatives(calls, intent)):
             if self._stop:
                 return
             self._save(step={"part": part, "step": intent, "since": time.time(), "trying": {"entity": c["data"]["entity_id"], "option": opt}})
@@ -359,15 +430,19 @@ class SelfTest:
                 self.ov.save({"profile_fixes": fx})
                 self._result(part, intent, "fixed", entity=e, option_from=c["data"]["option"], option_to=opt)
                 return
-        why = "rejected" if sent != "ok" else ("no_reaction" if ok is False else "no_data")
-        gone = [c["data"]["entity_id"] for c in calls if isinstance(c["data"].get("entity_id"), str) and self._offline(c["data"]["entity_id"])]
+        # Sent, but the value wasn't seen back ("not_confirmed": a slow cloud, a control that shows something else) is
+        # not a refusal - judged by what the power did, like a confirmed write.
+        refused = sent != "ok" and sent != "not_confirmed"
+        why = "rejected" if refused else ("no_reaction" if ok is False else "no_data")
+        gone = [c["data"]["entity_id"] for c in calls if isinstance(c["data"].get("entity_id"), str) and self._offline(c["data"]["entity_id"])
+                and (refused or c["data"]["entity_id"] in before)]
         offline_kind = None
         if gone:
             why = "offline"  # the device's integration went away in Home Assistant (e.g. evcc unreachable), not a refusal
             # which kind of control (for the developer): its domain and the integration's own key - never the user's name
             reg = (getattr(self.ctl, "_ent_reg", None) or {}).get(gone[0]) or {}
             offline_kind = f"{gone[0].split('.')[0]}:{reg.get('translation_key') or '?'}"
-        err = getattr(self.ctl, "last_send_error", None) if sent != "ok" else None
+        err = getattr(self.ctl, "last_send_error", None) if refused else None
         from .checks import ALPHA_PERIOD
         if err and ALPHA_PERIOD.search(err):
             why = "alpha_period"  # AlphaESS changes only a period that exists: one has to be made in its app first
@@ -389,15 +464,26 @@ class SelfTest:
             # using it all - the control worked, selling is just limited here (#61). Not a fault.
             self._result(part, intent, "skipped", why="export_limited", seen={k: f.get(k) for k in ("battery", "grid") if f})
             return
+        if part == "car" and why == "no_reaction":
+            soc = self._car_soc()
+            if soc is not None and soc >= CAR_FULL_AFTER:
+                # A full car (or one at its own charge limit) doesn't take power - the charger did nothing wrong (most
+                # of the shared "start: no reaction")
+                self._result(part, intent, "skipped", why="car_full", seen={"soc": soc})
+                return
+            why = "car_no_reaction"  # (said about the charger and the car, not "the battery")
         if why == "rejected" and err and not offline_kind:
             offline_kind = error_kind(err)  # for the developer: what kind of refusal (no names)
         rejected = [{"entity": c["data"].get("entity_id"), "value": c["data"].get("option", c["data"].get("value"))}
                     for c in calls if self.ctl._matches(c) is False]
         self._result(part, intent, "failed", why=why, rejected=rejected, error=err,
-                     seen={k: f.get(k) for k in ("battery", "grid", "ev") if f}, **({"offline": offline_kind} if offline_kind else {}))
+                     seen={k: f.get(k) for k in ("battery", "grid", "ev") if f}, **({"offline": offline_kind} if offline_kind else {}), **split)
 
-    def _alternatives(self, calls: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str]]:
-        """Other safe options for the selects in a step, the most alike first; at most a handful in all."""
+    def _alternatives(self, calls: list[dict[str, Any]], intent: str = "") -> list[tuple[dict[str, Any], str]]:
+        """Other safe options for the selects in a step, the most alike first; at most a handful in all. Never the
+        other way: hold or normal isn't "fixed" into Force Discharge because the battery happened to look right (#84)."""
+        from .control import safe_shared_fix
+
         out = []
         for c in calls:
             if c.get("service") != "select_option":
@@ -405,7 +491,7 @@ class SelfTest:
             e, want = c["data"]["entity_id"], str(c["data"].get("option"))
             opts = ((self.ctl.ha.states.get(e) or {}).get("attributes") or {}).get("options") or []
             words = set(re.findall(r"[a-z]{3,}", want.lower()))
-            cands = [o for o in opts if str(o) != want and not UNSAFE.search(str(o))]
+            cands = [o for o in opts if str(o) != want and not UNSAFE.search(str(o)) and safe_shared_fix(intent, want, str(o))]
             cands.sort(key=lambda o: -len(words & set(re.findall(r"[a-z]{3,}", str(o).lower()))))
             out += [(c, str(o)) for o in cands]
         return out[:MAX_TRIES]
@@ -449,6 +535,14 @@ class SelfTest:
             calls = self.ctl.calls("battery", {"intent": intent, "ctx": c})
             await self._step("battery", intent, calls, lambda fl, b, i=intent: _expect(i, fl, b), wait_s, base)
 
+    def _car_soc(self) -> float | None:
+        """The car's own level (%), when Home Assistant knows it."""
+        try:
+            v = self.ov._ev_soc().get("soc")
+            return float(v) if v is not None else None
+        except Exception:  # noqa: BLE001 - no car level: tested as before
+            return None
+
     async def _car(self) -> None:
         base: dict[str, Any] = {}
         top = 16
@@ -458,11 +552,22 @@ class SelfTest:
             for step in ("start", "low", "stop"):
                 self._result("car", step, "skipped", why="not_plugged")
             return
+        soc = self._car_soc()
+        if soc is not None and soc >= CAR_FULL:
+            for step in ("start", "low", "stop"):
+                self._result("car", step, "skipped", why="car_full", seen={"soc": soc})
+            return
+        onoff = bool(getattr(self.ctl, "onoff", lambda _p: False)("car"))
         for step, intent, amps in (("start", "charge", top), ("low", "charge", 6), ("stop", "stop", top)):
             if self._stop:
                 return
+            if step == "low" and onoff:
+                continue
             calls = self.ctl.calls("car", {"intent": intent, "ctx": {"current": amps}})
             await self._step("car", step, calls, lambda fl, b, s=step: _expect_car(s, fl, b), WAIT_S["car"], base)
+            if step == "start" and onoff:
+                # Full power or nothing: there is no slower charging to test (it failed as "no reaction")
+                self._result("car", "low", "skipped", why="onoff")
             if step == "start":
                 base["ev_high"] = self.ov.flow().get("ev")
                 if not base["ev_high"] or base["ev_high"] < 1000:
