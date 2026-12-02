@@ -2932,11 +2932,11 @@ function planTable(plan) {
     // "Covers the house" at the floor: the level doesn't fall and the house is bought - the battery is empty, it gives
     // nothing. (The sun covering the house also keeps the level, but nothing is bought.)
     if (act === "discharge" && start != null && start - h.soc < 0.05 && grid > 0.05) act = "empty";
-    // The same for an hour planned as holding at the minimum: there is nothing left to hold - the battery is empty.
-    if (act === "hold" && minSoc != null && start != null && start <= minSoc + 0.5 && h.soc <= minSoc + 0.5 && grid > 0.05) act = "empty";
     // "Holding" only where the battery is really held: an hour where the sun covers the house (nothing bought, nothing
     // sold) runs as normal - the battery just isn't needed.
     if (act === "hold" && Math.abs(grid) <= 0.01 && (h.sun ?? 0) > 0) act = "sun";
+    // An hour planned as holding at the minimum: there is nothing left to hold - the battery is empty.
+    if (act === "hold" && minSoc != null && start != null && start <= minSoc + 0.5 && h.soc <= minSoc + 0.5) act = "empty";
     return `${ended}<tr${newDay ? ' style="border-top:2px solid var(--line2)"' : ""}><td>${clock(h.t)}</td><td>${num(price, 2)} / ${num(sell, 2)}</td>
       <td><span style="color:${color[act] || "inherit"};font-weight:650">${t.a[act] || act}</span></td>
       <td>${start != null ? `${num(start, 0)} → ` : ""}${num(h.soc, 0)} %</td><td>${num(h.house, 1)}</td><td>${num(h.sun, 1)}</td><td>${car}</td>
