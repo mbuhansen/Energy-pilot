@@ -1250,14 +1250,6 @@ class Controller:
             blk = self._block = (act, adapters.window_start(now))
         return adapters.alpha_windows(now, blk[1], end if act in ("charge_grid", "export") else None)
 
-    def _first_action(self, step: dict[str, Any]) -> str | None:
-        """What the plan first wanted for this step's slot - kept while the slot lasts, as later plans change it."""
-        key = str(step.get("t"))
-        seen = getattr(self, "_first_seen", None)
-        if not seen or seen[0] != key:
-            seen = self._first_seen = (key, step.get("action"))
-        return seen[1]
-
     @staticmethod
     def _live_steps(b: dict[str, Any]) -> list[dict[str, Any]]:
         """The plan's steps whose slot hasn't ended yet - and only when the first of them has begun: after a gap in the
@@ -1311,14 +1303,6 @@ class Controller:
                 and step["action"] == "hold" and self._selling_sun_pays(b["steps"], bat)
             if intent == "hold" and (step.get("grid") or 0.0) <= 0.01 and not sells_sun:
                 intent = "normal"
-            # The soft reserve: an hour first planned to cover the house, where the house took more than foreseen and
-            # the battery reached the soft floor early, runs on into the reserve to the end of the hour - that's what the
-            # reserve is for. The plan has turned the rest of the hour into a hold (it never plans below the floor).
-            first = self._first_action(step)
-            self.reserve_slot = None
-            if intent == "hold" and first == "discharge" and bat.soft_soc and (f["soc"] or 0) <= bat.soft_soc + 1                     and (f["soc"] or 0) > bat.min_soc and not sells_sun:
-                intent = "normal"
-                self.reserve_slot = step.get("t")  # the detailed plan shows the hour as covering the house from the reserve
             slot_h = (b.get("slot_min") or 60) / 60  # the step is one price slot (a quarter of an hour in Europe)
             # The time left of the slot: the battery is to reach the step's level by its end, so the power follows
             # what is really left - not the whole slot (that left the battery above the plan when the house used less).
@@ -1652,7 +1636,13 @@ class Controller:
                     lo, hi = float(a.get("min", "-inf")), float(a.get("max", "inf"))
                 except (TypeError, ValueError):
                     continue
-                v = min(hi, max(lo, d["value"]))
+                want = d["value"]
+                v = min(hi, max(lo, want))
+                bound = max(abs(lo), abs(hi)) if math.isfinite(lo) and math.isfinite(hi) else math.inf
+                if math.isfinite(bound) and bound > 0 and abs(want) >= 3 * bound:
+                    # Far outside what the control takes (3152 W asked of one that goes to 200): another unit (0.1 kW,
+                    # %), not a value to cut to the limit - written as the limit it could mean full power (#92)
+                    self.__dict__.setdefault("unit_off", {})[d.get("entity_id")] = {"want": want, "lo": lo, "hi": hi, "t": time.time()}
                 d["value"] = int(v) if float(v).is_integer() else v
         return calls
 
@@ -1718,6 +1708,17 @@ class Controller:
             if self.is_battery(part):
                 want = self._guard(part, steady(prev, want, self._eeprom_floor(part)))
             calls = self.calls(part, want)
+            off = self.__dict__.get("unit_off") or {}
+            if self.is_battery(part) and want.get("intent") in ("charge", "export") and any(
+                    (c.get("data") or {}).get("entity_id") in off and time.time() - off[c["data"]["entity_id"]]["t"] < 5 for c in calls):
+                # a power that doesn't fit the control: the battery runs as normal (the inverter's own way) instead
+                # of being given the control's limit - and the self-check says why
+                if (prev or {}).get("intent") != "normal" or not getattr(self, "_unit_logged", False):
+                    _LOGGER.warning("%s: the power doesn't fit %s (another unit?) - the battery runs as normal", part,
+                                    ", ".join(off))
+                    self._unit_logged = True
+                want = {**want, "intent": "normal"}
+                calls = self.calls(part, want)
             prof = self._prof(part)
             # Changed when something else would be written: the level or a clock in the context that no call uses
             # (the battery's level while it charges) is no reason to write the same values again. An inverter that
@@ -2239,6 +2240,10 @@ class Controller:
                         "vals": {"list": ", ".join(e for ids in gone.values() for e in ids)}})
         if getattr(self, "car_stuck", {}).get("car"):
             out.append({"key": "charger_stuck", "level": "info", "vals": {}, "goto": "car"})
+        for e, u in (self.__dict__.get("unit_off") or {}).items():
+            if now_t - u["t"] < 3600:
+                out.append({"key": "unit_off", "level": "warn", "goto": "battery",
+                            "vals": {"e": e, "want": round(u["want"]), "lo": round(u["lo"]), "hi": round(u["hi"])}})
         pm = str((self.ha.states.get("select.predbat_mode") or {}).get("state") or "")
         if self.mode("battery") == "control" and pm and pm.lower() not in ("monitor", "unavailable", "unknown"):
             out.append({"key": "predbat_on", "level": "warn", "vals": {"mode": pm}, "goto": "battery"})

@@ -210,7 +210,7 @@ class Overview:
                 self.settings.setdefault("roles", {}).update({k: v for k, v in value.items() if k in ROLES})
             elif key in ("battery_kwh", "import_limit_kw", "fuse_a", "language", "setup_done", "style", "price_area", "tariff", "markup", "price_source", "tou", "vat", "battery_min_soc", "grid_charge",
                          "sell", "sell_price", "sell_fee", "solar_value", "ev_in_house", "battery_sign", "grid_sign", "grid_noise", "ev_follow_sun", "ev_fuse_guard",
-                         "battery_export", "battery_no_export_cheap", "scene_fx", "battery_wear", "battery_care", "battery_type", "battery_price", "fuse_ok", "own_history", "things", "things_dismissed", "power_tariff_price", "power_tariff_kind", "power_tariff_hours", "battery_grid_max", "battery_soft_min", "export_limit_kw", "agile_region", "restore_values", "hand_back_due", "owner_settings", "owner_pending", "battery_control_device",
+                         "battery_export", "battery_no_export_cheap", "scene_fx", "battery_wear", "battery_care", "battery_type", "battery_price", "fuse_ok", "own_history", "things", "things_dismissed", "power_tariff_price", "power_tariff_kind", "power_tariff_hours", "battery_grid_max", "export_limit_kw", "agile_region", "restore_values", "hand_back_due", "owner_settings", "owner_pending", "battery_control_device",
                          "offgrid", "reserve_soc", "emergency_soc", "gen_stop_soc", "gen_charge_kw", "gen_min_run_h",
                          "quiet_gen_from", "quiet_gen_to", "battery_charge_kw", "battery_discharge_kw", "ev_mode", "charger_kw", "ev_need_kwh",
                          "quiet_from", "quiet_to", "quiet_battery", "quiet_car",
@@ -940,9 +940,10 @@ class Overview:
         by_hour: dict[str, list[str]] = {}  # the user's own choices are kept by "YYYY-MM-DDTHH" (without the offset)
         for key in hours:
             by_hour.setdefault(key[:13], []).append(key)
-        for k, v in (self.settings.get("manual") or {}).items():
-            for key in by_hour.get(k, []):
-                hours[key]["manual"] = v  # the user's own choice for that hour
+        manual = self.settings.get("manual") or {}
+        for k, v in sorted(manual.items(), key=lambda kv: len(kv[0])):  # an hour first, then a half hour inside it
+            for key in (by_hour.get(k, []) if len(k) == 13 else [x for x in by_hour.get(k[:13], []) if x[:16] == k]):
+                hours[key]["manual"] = v  # the user's own choice for that hour (or half hour)
         for part, own in (self.settings.get("car_manual") or {}).items():
             for k, v in (own or {}).items() if isinstance(own, dict) else ():
                 for key in by_hour.get(k, []):
@@ -965,8 +966,6 @@ class Overview:
                         h["sell"] = round(self.engine.sell_at(sells, datetime.fromisoformat(st["t"]), fixed_sell), 3)
                     except Exception:  # noqa: BLE001 - the table just shows no feed-in price
                         pass
-                if st["action"] == "hold" and st["t"] == getattr(self.controller, "reserve_slot", None):
-                    h["reserve"] = True  # the battery covers the house from the reserve this hour (control.py)
                 if st["action"] in ("charge_grid", "charge_sun"):
                     h["charge"] = True
                 elif st["action"] == "export":

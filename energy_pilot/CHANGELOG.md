@@ -2,6 +2,35 @@
 
 Newest first. Each version lists what changed since the one before.
 
+## 0.141.2 – 2026-12-02
+
+- With half-hourly prices, your own charge/sell/hold choice in the plan applies to just the half hour you pick, not the whole hour. Choices already made for a whole hour still work.
+
+## 0.141.1 – 2026-12-02
+
+- Plan vs real: a tapped hour now shows as a span ("22–23") – the battery level is the one at the end of the hour, so it lines up with Home Assistant's history.
+
+## 0.141.0 – 2026-12-02
+
+- Every card has a small ⓘ: tap it to see what the card shows, where its numbers come from and what they do to the plan. In all 8 languages, and the same guide is in the Documentation tab.
+
+## 0.140.7 – 2026-12-02
+
+- Prices kept as one attribute per hour, named by the time (like Italy's PUN sensor), are read – the coming hours follow the real prices instead of the price right now all day.
+
+## 0.140.6 – 2026-12-02
+
+- The savings card now says Energy Pilot's share is "against the same battery without Energy Pilot" – the old wording could be read as if the inverter couldn't be controlled.
+
+## 0.140.5 – 2026-12-02
+
+- The hint under your own control steps now lists every value a step can use: {power_kw} (kW) and {charge_a} (A) as well as {power_w}.
+
+## 0.140.4 – 2026-12-01
+
+- A power far outside what the inverter's control allows (3152 W asked of one that goes to 200) is no longer cut to the limit, which could mean full power. The battery runs as normal instead, and "Things to check" says the control probably uses another unit.
+- The car's own "plugged in" sensor is found in any language (Renault's "Prise", a German "Stecker" …) and by what Home Assistant calls it, not only by English names.
+
 ## 0.140.3 – 2026-12-01
 
 - A feed-in price as high as the buy price is flagged under "Things to check" – it's nearly always the buy price chosen by mistake – with one tap to remove it.
