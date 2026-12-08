@@ -17,6 +17,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from . import applinks
 from . import safefile
 from . import adapters
 from .overview import Overview
@@ -28,6 +29,122 @@ FRONTEND = Path(__file__).parent / "frontend"
 # Where "Send to the developer" goes (report-worker/worker.js on Cloudflare). Empty: the button falls back to a
 # GitHub issue and the diagnostics download.
 REPORT_URL = os.environ.get("EP_REPORT_URL", "https://ep-reports.clahen86.workers.dev")
+
+
+def _bill(overview: Any, g: dict[str, Any], now: Any, country: str | None) -> dict[str, Any] | None:
+    """This month's electricity bill so far, and the whole month expected: the power (measured, at the real prices),
+    the supplier's part of it, the subscriptions (supplier, grid company, Energinet) and what was sold. Each fixed sum
+    only when it is really known - what isn't is named, never guessed."""
+    import calendar
+
+    try:
+        if not g or not g.get("month_from"):
+            return None
+        from datetime import datetime as _d
+
+        start = _d.fromisoformat(g["month_from"]).replace(tzinfo=now.tzinfo)
+        dim = calendar.monthrange(now.year, now.month)[1]
+        covered = max(0.5, (now - start).total_seconds() / 86400)
+        split = bool(g.get("month_split"))
+        paid = float(g.get("month_paid") or 0) if split else float(g.get("month_cost") or 0)
+        earned = float(g.get("month_earned") or 0) if split else 0.0
+        subs: list[dict[str, Any]] = []
+        missing: list[str] = []
+        markup = None
+        tf, cur = getattr(overview, "tariffs", None), overview.settings.get("tariff_current")
+        if tf and cur:
+            o = next((x for x in tf.offers() if x["id"] == cur), None)
+            if o:
+                from .tariffs import dk_part
+
+                parts = {round(dk_part(o, h), 4) for h in range(24)}
+                if len(parts) == 1:  # the same all day: exact. By the hour it depends on when it was bought - not shown
+                    markup = round(parts.pop() * float(g.get("month_kwh") or 0), 2)
+                subs.append({"kind": "supplier", "name": o["supplier"], "kr": float(o.get("monthly") or 0)})
+            elif (u := (tf.c.get("uk") or {}).get(cur)) and u.get("standing") is not None:
+                subs.append({"kind": "supplier", "name": u.get("name") or "Octopus", "kr": round(u["standing"] * dim, 2)})
+        ask = pick = None
+        if country == "DK":
+            gc = getattr(overview, "gridco", None)
+            found = (gc.c.get("found") if gc else None) or {}
+            gln = overview.settings.get("grid_gln") or ((found.get("best") or {}).get("gln") if found.get("sure") else None)
+            sub = gc.subscription(gln, bool(overview.role("pv_power")), now) if gc and gln else None
+            if sub:
+                name = next((x["name"] for x in gc.names() if x["gln"] == gln), "") or (found.get("best") or {}).get("name", "")
+                subs.append({"kind": "grid", "name": name, "kr": sub["kr"]})
+            else:
+                missing.append("grid")
+                if gc and found.get("best") and not overview.settings.get("grid_gln"):
+                    ask = {"best": found["best"], "all": gc.names()}
+            # always a way to pick or correct it
+            pick = {"gln": gln, "all": gc.names()} if gc and gc.names() else None
+            from .gridco import tso_month
+
+            subs.append({"kind": "tso", "name": "Energinet", "kr": tso_month(now.year, gc.energinet(now) if gc else None)})
+        if not any(x["kind"] == "supplier" for x in subs):
+            missing.append("supplier")
+        fixed = sum(x["kr"] for x in subs)
+        so_far = paid - earned + fixed * min(1.0, covered / dim)
+        whole = (paid - earned) / covered * dim + fixed if covered >= 3 else None
+        return {"from": g["month_from"], "days": dim, "covered": round(covered, 1), "kwh": round(float(g.get("month_kwh") or 0), 1),
+                "paid": round(paid, 2), "earned": round(earned, 2), "markup": markup, "subs": subs, "fixed": round(fixed, 2),
+                "so_far": round(so_far, 2), "whole": round(whole, 2) if whole is not None else None, "missing": missing, "ask": ask, "pick": pick}
+    except Exception:  # noqa: BLE001 - only shown
+        logging.getLogger(__name__).debug("Bill failed", exc_info=True)
+        return None
+
+
+def _pt_areas(overview: Any, country: str, lat: Any, lon: Any) -> dict[str, Any] | None:
+    """Flanders' areas for a house in Flanders: this year's fetched from the regulator, else the built-in ones."""
+    from datetime import datetime as _d
+
+    from .powertariff import flanders
+
+    base = flanders(country, lat, lon)
+    if not base:
+        return None
+    at = getattr(overview, "autotariffs", None)
+    live = at.flanders(_d.now().year) if at else None
+    return {**base, "areas": live["areas"], "year": live["year"], "src": "vnr"} if live else {**base, "src": "list"}
+
+
+def _pt_companies(overview: Any) -> dict[str, Any]:
+    """Sweden: the plans the grid companies publish themselves (RISE, fetched daily), then the built-in list for the
+    companies that don't publish yet."""
+    from .powertariff import SE_COMPANIES, SE_UPDATED
+
+    at = getattr(overview, "autotariffs", None)
+    import re as _re
+
+    live = (at.sweden() or {}).get("plans", []) if at else []
+    norm = lambda n: _re.sub(r"\s+ab$", "", n.strip().lower())  # noqa: E731
+    have = {norm(p["company"]) for p in live}
+    rest = [{**c, "src": "list"} for c in SE_COMPANIES
+            if not any(norm(c["name"]).startswith(h) or h.startswith(norm(c["name"])) for h in have)]
+    return {"updated": SE_UPDATED, "list": [{**p, "src": "rise"} for p in live] + rest}
+
+
+def _share_facts(eng: Any) -> dict[str, Any]:
+    """What Energy Pilot has learned about the house, for the picture to share - each only once it is really known."""
+    out: dict[str, Any] = {}
+    try:
+        st = eng.learning.state
+        out["days"] = len(st.get("reports") or [])
+        if out["days"] >= 7 and eng.ov.role("pv_power"):
+            sun = float((st.get("solar_bias") or {}).get("clear") or 0)
+            out["sun"] = round(sun, 2) if 0 < sun and abs(sun - 1.0) > 0.01 else None  # 1.0 is where it starts: not learned
+        cyc = getattr(eng, "cycles", None)
+        out["eff"] = round(cyc.round_trip(), 2) if cyc is not None and cyc.round_trip() is not None else None
+        by: dict[int, list[float]] = {}
+        for k, v in (st.get("house_hist") or {}).items():
+            by.setdefault(int(k[11:13]), []).append(float(v))
+        if len(by) == 24 and min(len(v) for v in by.values()) >= 5:
+            out["house"] = [round(sum(v) / len(v), 2) for _, v in sorted(by.items())]
+        need = sorted(float(x) for x in ((st.get("habits") or {}).get("need") or []) if x)
+        out["car"] = round(need[len(need) // 2]) if len(need) >= 3 else None
+    except Exception:  # noqa: BLE001 - only a picture
+        pass
+    return out
 
 
 def _fixed_lines(overview: Overview) -> list:
@@ -106,13 +223,27 @@ def _auth_ok(header: str | None, password: str) -> bool:
 ADDON_FROM = {"172.30.32.1", "172.30.32.2", "127.0.0.1", "::1"}
 
 
-def guard(password: str | None, addon: bool | None = None) -> object:
+def guard(password: str | None, addon: bool | None = None, overview: Any = None) -> object:
     addon = bool(os.environ.get("SUPERVISOR_TOKEN")) if addon is None else addon
 
     @web.middleware
     async def middleware(req: web.Request, handler: object) -> web.StreamResponse:
         if addon and req.remote not in ADDON_FROM:
             return web.Response(status=403, text="Only through Home Assistant")
+        if overview is not None and (out := req.headers.get("X-EP-Outside")) and out.startswith("https://") \
+                and req.remote in ("172.30.32.1", "127.0.0.1", "::1") and applinks.HEADER not in req.headers \
+                and getattr(overview, "outside", None) != out:
+            overview.outside = out[:200]  # Home Assistant's address from outside: the phone links (companion)
+        if applinks.HEADER in req.headers:
+            # A phone link (through the companion): only a link Energy Pilot made, and only what that link may
+            link = applinks.find(overview.settings if overview is not None else {}, req.headers.get(applinks.HEADER))
+            if link is None:
+                return web.Response(status=403, text="This link was deleted")
+            if not applinks.allowed(link, req.method, req.path):
+                return web.json_response({"error": "view_only"}, status=403)
+            req["link"] = link
+            if applinks.touch(link):
+                overview.save({"app_links": overview.settings.get("app_links")})
         if password and not _auth_ok(req.headers.get("Authorization"), password):
             return web.Response(status=401, headers={"WWW-Authenticate": 'Basic realm="Energy Pilot"'})
         # Changes only as JSON: a web page elsewhere can't send that without the browser asking first (CORS), and it
@@ -125,12 +256,12 @@ def guard(password: str | None, addon: bool | None = None) -> object:
 
 # Kept by Energy Pilot itself - never written from outside (a page, a script): they steer the hand-back and the sharing
 INTERNAL = {"install_id", "hand_back_due", "restore_values", "community", "latest", "trial", "owner_settings", "owner_pending",
-            "role_scale_for", "price_scale_for", "telemetry_sent", "first_seen", "first_control", "behind"}
+            "role_scale_for", "price_scale_for", "telemetry_sent", "first_seen", "first_control", "behind", "app_links"}
 # Numbers a setting can sensibly have: an unreadable one is left out (the old value stays), one outside is brought in.
 RANGES = {"battery_kwh": (0.5, 2000), "battery_min_soc": (0, 100), "import_limit_kw": (0, 1000), "fuse_a": (1, 400),
           "battery_charge_kw": (0.1, 500), "battery_discharge_kw": (0.1, 500), "charger_kw": (0.5, 400), "ev_need_kwh": (0, 300),
           "ev_target": (10, 100), "ev_sun_target": (10, 100), "ev_battery_kwh": (1, 300), "reserve_soc": (0, 100),
-          "emergency_soc": (0, 100), "gen_stop_soc": (0, 100), "markup": (-10000, 10000), "vat": (0, 100), "sell_price": (-10000, 10000),
+          "emergency_soc": (0, 100), "gen_stop_soc": (0, 100), "markup": (-10000, 10000), "sell_bonus_pct": (0, 1000), "sell_bonus_from": (0, 23), "sell_bonus_to": (0, 23), "vat": (0, 100), "sell_price": (-10000, 10000),
           "sell_fee": (-10000, 10000), "battery_wear": (0, 10000), "battery_price": (0, 10_000_000)}
 
 
@@ -153,7 +284,7 @@ def clean_settings(body: dict[str, Any]) -> dict[str, Any]:
 
 
 def make_app(runner: Runner, overview: Overview, password: str | None = None) -> web.Application:
-    app = web.Application(client_max_size=10 * 1024 * 1024, middlewares=[guard(password)])  # "Get help" may carry a few pictures
+    app = web.Application(client_max_size=10 * 1024 * 1024, middlewares=[guard(password, overview=overview)])  # "Get help" may carry a few pictures
 
     def lang(req: web.Request) -> str:
         code = str(req.query.get("lang", overview.settings.get("language") or overview.ha.config.get("language") or "en"))[:2].lower()
@@ -200,6 +331,7 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
                     other = None
             data["ledger"] = overview.engine.ledger.summary(_dt.now(_Z(runner.ha.config.get("time_zone") or "UTC")), other)
             data["ledger"]["view"] = overview.settings.get("saved_view") or "bat"
+            data["bill"] = _bill(overview, data["ledger"], _dt.now(_Z(runner.ha.config.get("time_zone") or "UTC")), runner.ha.config.get("country"))
             data["whatif"] = getattr(overview.engine, "whatif", None)
             tf = getattr(overview, "tariffs", None)
             data["tariffs"] = None
@@ -223,8 +355,10 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
                               "profile": bool(eng.profile), "car": eng.result.get("car"), "cars": eng.result.get("cars"), "things": eng.things.view(overview.settings, datetime.now(eng.tz)), "generator": eng.result.get("generator"), "sources": eng.sources_used(), "learning": eng.learning.summary(), "blend": eng.blend_info(), "retro": eng.retro_shown(),
                               "decision": overview.engine_decision(lang(req)), "selfcheck": eng.follow.check() + eng.checks + (overview.controller.watch_checks() if overview.controller else []),
                               "fixed": _fixed_lines(overview),
-                              "can_sell": bool(eng.can_export()),
+                              "can_sell": bool(eng.can_export()), "slot_min": b.get("slot_min"),
                               "tested": _tested(overview)}
+        if eng:
+            data["share_facts"] = _share_facts(eng)
         try:
             from . import trial
 
@@ -238,7 +372,7 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
             tz = ZoneInfo(runner.ha.config.get("time_zone") or "UTC")
             tlo = getattr(overview, "timeline", None)
             data["today_log"] = _tl.today(list(tlo.rows) if tlo else [], tz)
-            data["next_step"] = _tl.next_step(eng.result if eng else None)
+            data["next_step"] = _tl.next_step(eng.result if eng else None, overview.sell_sun())
         except Exception:  # noqa: BLE001 - only a hint
             data["today_log"], data["next_step"] = [], None
         # For the companion's entities: the battery's health (what it really holds against its label, learned) and
@@ -272,9 +406,17 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
 
         country = (runner.ha.config.get("country") or "DK").upper()
         area = price_area(float(runner.ha.config.get("latitude") or 56), float(runner.ha.config.get("longitude") or 10), country)
-        return web.json_response({"settings": overview.settings, "roles": overview.roles(), "capacity_guess": guess, "area_guess": area,
+        hide = applinks.PRIVATE | INTERNAL if "link" in _req else {"app_links"}
+        return web.json_response({"settings": {k: v for k, v in overview.settings.items() if k not in hide},
+                                  "link": ({"name": _req["link"].get("name"), "control": bool(_req["link"].get("control"))}
+                                           if "link" in _req else None),
+                                  "roles": overview.roles(), "capacity_guess": guess, "area_guess": area,
                                   "zones": ZONES.get(country, []), "tou_presets": __import__("energy_pilot.sources", fromlist=["TOU_PRESETS"]).TOU_PRESETS, "country": country, "currency": runner.ha.config.get("currency"), "bare_spot": overview.bare_spot(), "phase_meters": overview.phase_meters(), "night_update_ok": __import__("energy_pilot.nightupdate", fromlist=["possible"]).possible(),
                                   "sources": {r: overview.source(r) for r in overview.roles()},
+                                  # the power tariff found for the house (Norway's steps; Flanders' areas) - offered, never set
+                                  "pt_offer": (getattr(overview, "ptsource", None) and overview.ptsource.offer()) or None,
+                                  "pt_areas": _pt_areas(overview, country, runner.ha.config.get("latitude"), runner.ha.config.get("longitude")),
+                                  "pt_companies": _pt_companies(overview) if country == "SE" else None,
                                   "phones": __import__("energy_pilot.alerts", fromlist=["phones"]).phones(getattr(overview.controller, "services", None)),
                                   "candidates": overview.candidates(),
                                   "phase_ctl": _phase_ctl(),
@@ -286,6 +428,7 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
                                   "month_peak": overview.engine.month_peak.level() if overview.engine else None,
                                   "capacity_learned": overview.engine.batt_learn.capacity() if overview.engine else None,
                                   "wear_default": overview.engine.wear(own=False) if overview.engine else None,
+                                  "market_sell_ok": bool(overview.engine and overview.engine.market_spot()),
                                   "battery_type_found": overview.engine.battery_type() if overview.engine else None,
                                   "roles_all": {r: overview.role_all(r) for r in ("pv_power", "solar_today", "solar_tomorrow")},
                                   "charger_switches": switches(), "thing_options": thing_options(), "charger_devices": charger_devices(),
@@ -369,6 +512,11 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
                     except Exception:  # noqa: BLE001
                         pass
                 return web.json_response({"ok": True})
+        # The user's own price or hours after picking a published tariff: theirs from now on - not put back by the
+        # next refresh of the published one
+        if {"power_tariff_price", "power_tariff_hours", "power_tariff_peaks", "power_tariff_price_off"} & set(body) and "power_tariff_ref" not in body:
+            body["power_tariff_ref"] = None
+            body.setdefault("power_tariff_checked", None)
         if isinstance(body.get("cars"), list):  # a new car gets its id here
             from .carlist import new_id
 
@@ -400,9 +548,9 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
                 await overview.controller.discover()  # the chosen switch - or a charger picked by its sensors - is used at once
             except Exception:  # noqa: BLE001
                 pass
-        if overview.engine and set(body) & {"tariff", "markup", "vat", "price_area", "price_source"}:
+        if overview.engine and set(body) & {"tariff", "transfer", "markup", "vat", "price_area", "price_source"}:
             overview.engine._prices_at = 0.0  # the own spot prices are fetched again with the new taxes and area
-        if overview.engine and set(body) - {"saved_view"}:  # only what the card shows: no new plan
+        if overview.engine and set(body) - {"saved_view", "grid_gln"}:  # only what the card shows: no new plan
             try:
                 overview.engine.run()  # the new choices show at once
             except Exception:  # noqa: BLE001
@@ -414,7 +562,10 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
         body = await req.json()
         if not overview.engine or not body.get("id"):
             return web.json_response({"error": "bad request"}, status=400)
-        overview.engine.things.arm(str(body["id"]), bool(body.get("armed")))
+        kind = next((t.get("kind") for t in overview.settings.get("things") or [] if isinstance(t, dict) and t.get("id") == body["id"]), None)
+        overview.engine.things.arm(str(body["id"]), bool(body.get("armed")), kind)
+        if kind == "heatpump" and not body.get("armed"):
+            await overview.engine.things.hp_release(runner.ha, str(body["id"]))
         try:
             overview.engine.run()
         except Exception:  # noqa: BLE001
@@ -578,6 +729,11 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
 
     async def stop_all(_req: web.Request) -> web.Response:
         runner.all_to_shadow()
+        things = overview.settings.get("things") or []
+        if any(isinstance(t, dict) and t.get("kind") == "heatpump" and t.get("live") for t in things):
+            overview.save({"things": [{**t, "live": False} if isinstance(t, dict) and t.get("kind") == "heatpump" else t for t in things]})
+        if overview.engine:
+            await overview.engine.things.hp_release(runner.ha)
         if overview.controller:
             await overview.controller.release()
         if overview.settings.get("trial"):
@@ -593,7 +749,7 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
         roles = overview.roles()
         ents = sorted({e for v in roles.values() for e in (v if isinstance(v, list) else [v]) if e})
         secret = ("token", "password", "api_key", "apikey", "secret")
-        settings = {k: v for k, v in overview.settings.items() if not any(w in k.lower() for w in secret)}
+        settings = {k: v for k, v in overview.settings.items() if not any(w in k.lower() for w in secret) and k != "app_links"}
         out = {
             "made": _dt.now().isoformat(timespec="seconds"),
             "version": os.environ.get("BUILD_VERSION", "dev"),
@@ -1011,5 +1167,37 @@ def make_app(runner: Runner, overview: Overview, password: str | None = None) ->
     app.router.add_post("/api/things/arm", things_arm)
     app.router.add_post("/api/mode", mode)
     app.router.add_post("/api/shadow_all", stop_all)
+    async def links_get(_req: web.Request) -> web.Response:
+        return web.json_response({"links": applinks.shown(overview.settings, getattr(overview, "outside", None)),
+                                  "outside": bool(getattr(overview, "outside", None))})
+
+    async def links_post(req: web.Request) -> web.Response:
+        """New link {name, control}, or {delete: id} - from Home Assistant's own page only (a link can't reach this)."""
+        b = await req.json()
+        cur = applinks.links(overview.settings)
+        if b.get("delete"):
+            cur = [x for x in cur if x.get("id") != b["delete"]]
+        elif len(cur) < applinks.MAX:
+            cur.append(applinks.make(str(b.get("name") or ""), bool(b.get("control"))))
+        overview.save({"app_links": cur})
+        return await links_get(req)
+
+    async def manifest(_req: web.Request) -> web.Response:
+        """The phone's home screen icon: opens on its own, without the browser's bar."""
+        return web.json_response({"name": "Energy Pilot", "short_name": "Energy Pilot", "start_url": "./", "scope": "./",
+                                  "display": "standalone", "background_color": "#06080d", "theme_color": "#06080d",
+                                  "icons": [{"src": "static/icons/icon-192.png", "sizes": "192x192", "type": "image/png"},
+                                            {"src": "static/icons/icon-512.png", "sizes": "512x512", "type": "image/png"}]},
+                                 content_type="application/manifest+json")
+
+    app.router.add_get("/api/app_links", links_get)
+    app.router.add_post("/api/app_links", links_post)
+    async def sw(_req: web.Request) -> web.Response:
+        """A service worker that does nothing but be there: some browsers offer "Install" only with one."""
+        return web.Response(text="self.addEventListener('fetch', () => {});\n", content_type="application/javascript",
+                            headers={"Cache-Control": "no-cache"})
+
+    app.router.add_get("/manifest.webmanifest", manifest)
+    app.router.add_get("/sw.js", sw)
     app.router.add_static("/static", FRONTEND)
     return app

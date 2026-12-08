@@ -20,6 +20,8 @@ import time
 from typing import Any
 from urllib.parse import quote
 
+from . import react
+
 _LOGGER = logging.getLogger(__name__)
 
 REPO = "https://github.com/Clahen86/Energy-pilot/issues/new"
@@ -83,10 +85,34 @@ def _expect(intent: str, f: dict[str, Any], base: dict[str, Any]) -> bool | None
     return not (b > 300 and (g or 0) > 300) and not (b < -300 and (g or 0) < -300) and not idle_buying
 
 
+def _used(f: dict[str, Any]) -> float | None:
+    """What the house and the car use together, from the meters (W)."""
+    if f.get("grid") is None:
+        return None
+    return (f.get("pv") or 0) + f["grid"] - (f.get("battery") or 0)
+
+
 def _expect_car(step: str, f: dict[str, Any], base: dict[str, Any]) -> bool | None:
     ev = f.get("ev")
+    kw, used, used0 = base.get("kw") or 0, _used(f), base.get("used0")
+    jump = used - used0 if base.get("cloud") and f.get("grid_measured") and used is not None and used0 is not None and kw else None
     if ev is None:
-        return None
+        if jump is None:
+            return None
+        ev = 0.0  # a cloud car's power unavailable: the meters alone tell
+    # The car's own power only from its maker's cloud (#107): it can say 0 for many minutes while charging. The jump on
+    # the meters tells instead - up by most of the charger's power at the start, back down at the stop (an oven going
+    # on at the same time can't do both).
+    if step == "start" and (ev < 1000 or f.get("ev_est")):
+        if jump is not None and jump >= kw * 600:
+            base["est"] = True
+            return True
+        if f.get("ev_est"):
+            return False  # only Energy Pilot's own guess: the meters must show the jump
+    if step == "stop" and (base.get("est") or jump is not None):
+        # A cloud car: only the meters, also when the cloud saw the start in time - its reading lags the other way too
+        # and can say 5.5 kW minutes after the stop (#107)
+        return None if jump is None else jump <= kw * 300
     if step == "start":
         return ev >= 1000
     if step == "low":
@@ -389,8 +415,15 @@ class SelfTest:
             seen = True
             good_since = (good_since or time.time()) if ok else None
             if good_since and time.time() - good_since >= STEADY_S and time.time() - t0 >= MIN_S:
+                self._react_s = good_since - (getattr(self, "_sent_t", None) or t0)  # from the command to the power right (react.py)
                 return True, last
         return (False if seen else None), last
+
+    def _seen_react(self, part: str, secs: float) -> None:
+        eng = getattr(self.ctl, "engine", None)
+        if eng is not None and getattr(eng, "learning", None) is not None:
+            kind = (getattr(self.ctl, "platforms", None) or {}).get("car") if part.startswith("car") else self.ctl.profile_key("battery")
+            react.seen(eng.learning.state, "car" if part.startswith("car") else part, secs, kind)
 
     async def _wake(self, part: str, intent: str) -> None:
         """An inverter that was asleep (a Kostal at night) first starts up and checks the grid - several minutes. The
@@ -415,6 +448,7 @@ class SelfTest:
         # write that went through (a charger's switch only there while it charges) keeps the real reason.
         before = {c["data"]["entity_id"] for c in calls if isinstance((c.get("data") or {}).get("entity_id"), str)
                   and self._offline(c["data"]["entity_id"])}
+        self._sent_t = time.time()
         sent = await self.ctl._send(calls, force=True)
         split = {"writes": "one_by_one"} if getattr(self.ctl, "last_split", False) is True else {}
         # A register write the inverter refused: failed, whatever the battery happens to be doing (a hold "passed" on a
@@ -427,10 +461,26 @@ class SelfTest:
             await self._wake(part, intent)
             ok, f = await self._watch(check, wait_s, base)
         if ok:
-            self._result(part, intent, "ok", **split)
+            secs = round(getattr(self, "_react_s", 0) or 0)
+            self._seen_react(part, secs)
+            self._result(part, intent, "ok", secs=secs, **split)
             return
         if self._stop:
             return
+        # The battery did the opposite of what was asked, at about the asked power: its sensor counts the other way
+        # (Marstek's "+ discharging", #110) - turned round, and the step watched again; kept only if it then passes.
+        bw = (f or {}).get("battery") or 0
+        if part == "battery" and intent in ("charge", "export") and not reg_refused and f \
+                and (bw <= -300 if intent == "charge" else bw >= 300) and self.ov.settings.get("battery_sign") not in (1, -1) \
+                and not (hasattr(self.ov, "battery_pair") and self.ov.battery_pair()):
+            self.ov.save({"battery_sign": -self.ov.battery_sign()})
+            ok, f = await self._watch(check, wait_s, base)
+            if ok:
+                self._result(part, intent, "fixed", entity=self.ov.role("battery_power"), option_from="+", option_to="-")
+                return
+            self.ov.save({"battery_sign": None})
+            if self._stop:
+                return
         # Not right: try the control's other options, one at a time.
         for c, opt in ([] if reg_refused else self._alternatives(calls, intent)):
             if self._stop:
@@ -475,7 +525,11 @@ class SelfTest:
                 # it and the battery rests - nothing to tell by in daylight. Not a fault: tried again another time.
                 self._result(part, intent, "skipped", why="sun_covers")
                 return
-        if part == "battery" and intent == "export" and why == "no_reaction" and f and (f.get("battery") or 0) <= -300:
+        # (Or the grid at about zero with a house using power and no sun to speak of: only the battery can be covering
+        # it - Solis shows its battery power with the wrong sign while forced to discharge, #127.)
+        covers = bool(f) and f.get("grid") is not None and (f.get("house") or 0) >= 300 \
+            and abs(f["grid"]) <= 150 and (f.get("pv") or 0) < (f.get("house") or 0) / 2
+        if part == "battery" and intent == "export" and why == "no_reaction" and f and ((f.get("battery") or 0) <= -300 or covers):
             # The battery discharged but nothing was sold: an export limit in the inverter (zero export) or a house
             # using it all - the control worked, selling is just limited here (#61). Not a fault.
             self._result(part, intent, "skipped", why="export_limited", seen={k: f.get(k) for k in ("battery", "grid") if f})
@@ -492,8 +546,11 @@ class SelfTest:
             offline_kind = error_kind(err)  # for the developer: what kind of refusal (no names)
         rejected = [{"entity": c["data"].get("entity_id"), "value": c["data"].get("option", c["data"].get("value"))}
                     for c in calls if self.ctl._matches(c) is False]
+        # for the developer (no names): how the write went, how many controls were sent and how many didn't stick -
+        # tells "the inverter ignored it" from "a value didn't take" in the shared results (Solarman, cars)
         self._result(part, intent, "failed", why=why, rejected=rejected, error=err,
-                     seen={k: f.get(k) for k in ("battery", "grid", "ev") if f}, **({"offline": offline_kind} if offline_kind else {}), **split)
+                     seen={k: f.get(k) for k in ("battery", "grid", "ev") if f}, **({"offline": offline_kind} if offline_kind else {}), **split,
+                     sent=str(sent)[:20], ncalls=len(calls), nmiss=len(rejected))
 
     def _alternatives(self, calls: list[dict[str, Any]], intent: str = "") -> list[tuple[dict[str, Any], str]]:
         """Other safe options for the selects in a step, the most alike first; at most a handful in all. Never the
@@ -523,7 +580,7 @@ class SelfTest:
         ctx = _limit(ctx, soc)
         steps = self.ctl.profile_steps("battery") or {}
         key = self.ctl.profile_key("battery") or ""
-        wait_s = WAIT_S["cloud" if key in CLOUD else "local"]
+        wait_s = react.wait(WAIT_S["cloud" if key in CLOUD else "local"], self.ov.settings, react.key("battery", key))
         plan = ["hold", "charge"]
         if steps.get("export") and self.ov.settings.get("battery_export"):
             plan.append("export")
@@ -532,8 +589,9 @@ class SelfTest:
         for intent in plan:
             if self._stop:
                 return
-            if intent == "charge" and _adapters().PROFILES.get(key, {}).get("grid_charge") is False:
-                self._result("battery", intent, "skipped", why="no_grid_charge")  # the profile can't charge from the grid
+            if intent == "charge" and (self.ctl.no_grid_charge() if hasattr(self.ctl, "no_grid_charge") else _adapters().PROFILES.get(key, {}).get("grid_charge") is False):
+                bp = key == "goodwe" and not (_adapters().PROFILES.get(key, {}).get("grid_charge") is False)
+                self._result("battery", intent, "skipped", why="goodwe_bp" if bp else "no_grid_charge")  # it can't charge from the grid
                 continue
             # near full a battery tapers to a trickle (and a cold one takes little): no telling by its power then
             if intent == "charge" and soc is not None and soc >= 92:
@@ -575,20 +633,39 @@ class SelfTest:
             for step in ("start", "low", "stop"):
                 self._result("car", step, "skipped", why="not_plugged")
             return
+        if self._charger_locked():
+            for step in ("start", "low", "stop"):
+                self._result("car", step, "skipped", why="charger_locked")  # its switch is gone while locked (Wallbox)
+            return
         soc = self._car_soc()
         if soc is not None and soc >= CAR_FULL:
             for step in ("start", "low", "stop"):
                 self._result("car", step, "skipped", why="car_full", seen={"soc": soc})
             return
+        f0 = self.ov.flow()
+        base["used0"] = _used(f0) if (f0.get("ev") or 0) < 200 else None  # before the start, the car not charging
+        eng = getattr(self.ov, "engine", None)
+        try:
+            base["kw"] = float(eng.charger_kw() if eng is not None and hasattr(eng, "charger_kw") else self.ov.settings.get("charger_kw") or 0)
+        except (TypeError, ValueError):
+            base["kw"] = 0
+        # only a car measured through its maker's cloud is judged by the meters too - a charger on the wall measures itself
+        base["cloud"] = getattr(self.ov, "ev_cloud", lambda: None)() is not None
         onoff = bool(getattr(self.ctl, "onoff", lambda _p: False)("car"))
         low = max(6, int(getattr(self.ctl, "min_amps", lambda _p: None)("car") or 6))
+        car_plat = (getattr(self.ctl, "platforms", None) or {}).get("car")
+        # Wallbox's cloud is read every 90 s per Wallbox set up: two of them and the whole usual wait is one reading
+        car_wait = react.wait(WAIT_S["car"] * (2 if car_plat == "wallbox" else 1), self.ov.settings, react.key("car", car_plat))
         for step, intent, amps in (("start", "charge", top), ("low", "charge", low), ("stop", "stop", top)):
             if self._stop:
                 return
             if step == "low" and onoff:
                 continue
+            if step == "low" and base.get("est"):
+                self._result("car", "low", "skipped", why="cloud_car")  # slower charging can't be seen on the meters for sure
+                continue
             calls = self.ctl.calls("car", {"intent": intent, "ctx": {"current": amps}})
-            await self._step("car", step, calls, lambda fl, b, s=step: _expect_car(s, fl, b), WAIT_S["car"], base)
+            await self._step("car", step, calls, lambda fl, b, s=step: _expect_car(s, fl, b), car_wait, base)
             if step == "low" and (self.state.get("results") or [{}])[-1].get("result") == "failed" \
                     and (self.ov.flow().get("ev") or 0) < 200 and amps < 10:
                 # The charging stopped at this current (some cars stop at 6 A, and the charger then won't start again
@@ -596,19 +673,29 @@ class SelfTest:
                 self.ov.save({"car_min_a": {**(self.ov.settings.get("car_min_a") or {}), "car": amps + 1}})
                 _LOGGER.info("The car stopped charging at %d A - %d A is the least from now on", amps, amps + 1)
                 await self._step("car", "start", self.ctl.calls("car", {"intent": "charge", "ctx": {"current": top}}),
-                                 lambda fl, b: _expect_car("start", fl, b), WAIT_S["car"], base)
+                                 lambda fl, b: _expect_car("start", fl, b), car_wait, base)
                 # (the start again replaces the first start's line; the low step's new result replaces the failed one)
                 calls = self.ctl.calls("car", {"intent": "charge", "ctx": {"current": amps + 1}})
-                await self._step("car", "low", calls, lambda fl, b: _expect_car("low", fl, b), WAIT_S["car"], base)
+                await self._step("car", "low", calls, lambda fl, b: _expect_car("low", fl, b), car_wait, base)
             if step == "start" and onoff:
                 # Full power or nothing: there is no slower charging to test (it failed as "no reaction")
                 self._result("car", "low", "skipped", why="onoff")
             if step == "start":
                 base["ev_high"] = self.ov.flow().get("ev")
+                if base.get("est") and (base["ev_high"] or 0) < 1000:
+                    base["ev_high"] = base["kw"] * 1000  # seen on the meters, not the car's own sensor (#107)
                 if not base["ev_high"] or base["ev_high"] < 1000:
                     self._result("car", "low", "skipped", why="not_charging")
                     self._result("car", "stop", "skipped", why="not_charging")
                     return
+
+    def _charger_locked(self) -> bool:
+        """The charger's own lock is on (Wallbox): it takes no start - and Energy Pilot never unlocks it."""
+        reg = getattr(self.ctl, "_ent_reg", None) or {}
+        devs = {(reg.get(e) or {}).get("device_id") for e in (getattr(self.ctl, "entities", None) or {}).get("car", [])} - {None}
+        states = getattr(getattr(self.ctl, "ha", None), "states", None) or {}
+        return any(eid.startswith("lock.") and r.get("device_id") in devs and (states.get(eid) or {}).get("state") == "locked"
+                   for eid, r in reg.items())
 
     # ---------- the report ----------
     def report_url(self) -> str | None:
@@ -657,10 +744,12 @@ def _ctx_defaults() -> dict[str, Any]:
 
 
 def _limit(ctx: dict[str, Any], soc: float | None) -> dict[str, Any]:
-    """At most 1 kW, and a target a few percent away - so a step can't run on."""
+    """1 kW (800 W selling), and a target a few percent away - so a step can't run on. Not the plan's own power:
+    a hold hour carries a tiny rate (250 W seen), too little to tell from the house's own swings."""
     out = dict(ctx)
-    for k in ("power_w", "export_w"):
-        out[k] = min(float(out.get(k) or TEST_W), TEST_W if k == "power_w" else 800)
+    cap = float(out.get("max_charge_w") or out.get("max_power_w") or TEST_W)
+    for k, top in (("power_w", TEST_W), ("export_w", 800)):
+        out[k] = min(top, cap) if cap > 0 else top
     out["power_kw"] = round(out["power_w"] / 1000, 2)
     if "charge_a" in out:
         out["charge_a"] = max(1, min(int(out["charge_a"] or 20), 20))

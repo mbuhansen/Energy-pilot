@@ -95,6 +95,7 @@ class CarSize:
         self.state = state
         self._start: tuple[float, float] | None = None  # soc, session kWh when this charge began
         self._kw: list[float] = []  # this session's charging power (kW), one a minute
+        self.model: str | None = None  # the car's make and model (control.car_model) - for the shared sizes
 
     def see(self, plug: bool | None, soc: float | None, session_kwh: float | None, power_w: float | None = None) -> None:
         self._see_power(plug, power_w)
@@ -141,12 +142,40 @@ class CarSize:
         seen = self.state.get("ev_kwh_seen") or []
         if len(seen) >= 2:
             return round(median(seen), 1), "learned"
+        # Not learned yet: what other homes learned for the same make and model (common "cars", at least three agree)
+        cars = ((settings.get("community") or {}).get("common") or {}).get("cars") or {}
+        try:
+            peers = float((cars.get(self.model or "") or {}).get("kwh") or 0)
+        except (TypeError, ValueError):
+            peers = 0.0
+        if MIN_KWH <= peers <= 220:
+            return round(peers, 1), "peers"
         return DEFAULT_KWH, "guess"
+
+
+TRIP_AWAY_S = 600  # unplugged this long: the car has left - a moment to move it doesn't count
 
 
 def trip_done(settings: dict[str, Any], plug: bool | None, was_plugged: bool, soc: float | None) -> bool:
     """The trip button goes off by itself when the car leaves full (unplugged at 95 % or more)."""
     return bool(settings.get("ev_trip")) and was_plugged and not plug and (soc is None or soc >= 95)
+
+
+def trip_off(away: dict[str, float], part: str, trip: bool, plug: bool | None, soc: float | None, now: float) -> bool:
+    """The trip button goes off when the car leaves: at once when it leaves full, else once it has been unplugged
+    for 10 minutes - also when it left before it was full (#106). away keeps when each car was unplugged."""
+    if plug is None:
+        return False  # not known: nothing decided
+    if plug:
+        away.pop(part, None)
+        return False
+    since = away.setdefault(part, now)
+    if not trip:
+        return False
+    if soc is not None and soc >= 95 or now - since >= TRIP_AWAY_S:
+        away.pop(part, None)
+        return True
+    return False
 
 
 def unplugged(state: Any) -> bool:

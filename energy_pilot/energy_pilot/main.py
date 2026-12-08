@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime
 import json
 import logging
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from . import batteries as batteries_mod
 from .ha import HomeAssistant
 from .cards import Cards
 from .control import Controller
@@ -132,6 +134,15 @@ async def main() -> None:
     from .tariffs import Tariffs
 
     overview.tariffs = Tariffs(data_dir)  # which electricity deal would have been cheapest
+    from .gridco import GridCompany
+
+    overview.gridco = GridCompany(data_dir)  # Denmark: the grid company, found from the price (for the bill)
+    from .ptsource import PowerTariffSource
+
+    overview.ptsource = PowerTariffSource(data_dir)  # Norway: the grid company's capacity steps, offered with one tap
+    from .autotariffs import AutoTariffs
+
+    overview.autotariffs = AutoTariffs(data_dir)  # Flanders' and Sweden's tariffs, fetched by themselves
 
     async def run_engine() -> None:
         await ha.connected.wait()
@@ -185,8 +196,12 @@ async def main() -> None:
                 fl, ns = overview.flow() or {}, getattr(engine, "now_slot", None) or {}
                 overview.hourly.add(datetime.now(engine.tz), fl.get("house"), fl.get("sun", fl.get("pv")), ns.get("base_price", ns.get("price")), ns.get("base_sell", ns.get("sell")))
                 await engine.refresh_whatif()
+                await engine.refresh_away_calendar()
                 await engine.join_power_down()
                 await engine.refresh_tariffs()
+                await engine.refresh_gridco()
+                await engine.refresh_ptsource()
+                await engine.refresh_autotariffs()
             except Exception:  # noqa: BLE001 - tries again next round
                 log.warning("Engine round failed", exc_info=True)
             # Every 5 minutes, and just after each quarter hour starts - prices change on the quarter, so the battery
@@ -252,6 +267,9 @@ async def main() -> None:
                 last = (controller.last.get("battery") or {}) if hasattr(controller, "last") else {}
                 if last.get("intent") == "charge" and controller.mode("battery") == "control" and (engine.settings().import_limit_kw or overview.settings.get("fuse_a")):
                     await controller.tick(("battery", *controller.bat_parts()))
+                elif controller.mode("battery") == "control" and (last.get("intent") == "hold" or controller.sun_in()) and controller._sun_in_ok():
+                    # holding: sun nobody foresaw is let into the battery within minutes (Controller._sun_into_hold)
+                    await controller.tick(("battery", *controller.bat_parts()))
             except Exception:  # noqa: BLE001
                 logging.getLogger("energy_pilot.engine").debug("Charge limit check failed", exc_info=True)
             for job in (controller.keep, controller.guard, controller.recheck, controller.finish_hand_back):
@@ -307,7 +325,14 @@ async def main() -> None:
                             * float((st.get("role_scale") or {}).get("battery_power") or 1)  # (a kW sensor without a unit, found)
                     except (TypeError, ValueError):
                         raw = None
-                    engine.watch_sign(raw, overview.flow().get("soc"))
+                    packs = overview.flow().get("batteries")
+                    # battery 1's own level - with more batteries the flow's level is all of them together
+                    engine.watch_sign(raw, packs[0]["soc"] if packs else overview.flow().get("soc"))
+                for x in batteries_mod.extras(st):  # each extra battery's own direction, from its own level
+                    if x.get("power") and x.get("sign") not in (1, -1):
+                        bs2 = ha.states.get(x["power"])
+                        batteries_mod.watch_sign(engine.learning.state.setdefault("battery_signs", {}), engine.__dict__.setdefault("_signs_prev", {}),
+                                                 x["power"], batteries_mod._watts(bs2), batteries_mod._num(ha.states.get(x.get("soc") or "")))
                 f = overview.flow()
                 try:  # the battery's own kWh counters, once they have shown they agree with its power (battcount.py)
                     counted = engine.batt_counters.step(ha.states, f.get("battery"), __import__("time").time(),
@@ -353,11 +378,14 @@ async def main() -> None:
                     engine.ghosts.see(f"car{i + 2}", now, c.get("plug"), c.get("power"), price, 30)
                 car1 = carlist.car_in(st, "car")
                 if car1 is None:  # with more cars on one charger the size is each car's own, not learned as one
+                    if controller is not None and hasattr(controller, "car_model"):
+                        engine.car_size.model = controller.car_model()  # for other homes' size of the same car
                     engine.car_size.see(f.get("plug"), ev.get("soc"), ev.get("session_kwh"), own_w)
-                from .evsoc import trip_done
+                from .evsoc import trip_off
 
-                if trip_done({"ev_trip": car1.get("trip")} if car1 else st, f.get("plug"), getattr(engine, "_was_plugged", False), ev.get("soc")):
-                    # the car left full: back to the everyday target
+                away = engine.__dict__.setdefault("_trip_away", {})
+                if trip_off(away, "car", bool((car1 or {}).get("trip") if car1 else st.get("ev_trip")), f.get("plug"), ev.get("soc"), time.time()):
+                    # the car left (full, or unplugged 10 minutes): back to the everyday target
                     overview.save(carlist.update_car(st, car1["id"], {"trip": False}) if car1 else {"ev_trip": False})
                 try:
                     from .evsoc import end_charge_now
@@ -373,7 +401,7 @@ async def main() -> None:
 
                 for i, (c, x) in enumerate(zip(_extras(st), extra)):
                     car = carlist.car_in(st, f"car{i + 2}")
-                    if (car or c).get("trip") and was.get(i) and not x.get("plug") and (x.get("soc") is None or x["soc"] >= 95):
+                    if trip_off(away, f"car{i + 2}", bool((car or c).get("trip")), x.get("plug"), x.get("soc"), time.time()):
                         if car:
                             overview.save(carlist.update_car(st, car["id"], {"trip": False}))
                         else:
@@ -383,15 +411,23 @@ async def main() -> None:
                 engine.batt_learn.see(f.get("battery"), f.get("soc"), 30 / 3600)
                 if f.get("grid_measured"):
                     engine.ac_steps.see(__import__("time").time(), f)  # only on a real grid meter: a worked-out grid jumps by 1:1
+                    # a sun or car sensor that is set up but has no value now is unknown, not zero (cycles.py)
+                    has = {**(f.get("has") or {}), "pv": bool(overview.role("pv_power")) or bool((f.get("has") or {}).get("pv")),
+                           "ev": bool(overview.role("ev_power")) or bool((f.get("has") or {}).get("ev"))}
+                    engine.cycles.see(__import__("time").time(), {**f, "has": has}, engine.ac_steps.share_out)  # whole points
+                else:
+                    engine.cycles.reset()  # no measured grid this time: the point under way isn't whole
                 engine.batt_learn.see_temp(f.get("battery"), f.get("soc"), engine.battery_temp())
                 engine.grid_peak.see(now, f.get("grid"))
                 engine.export_cap.see(now, f.get("grid"))
                 # The house's own history (used when HA keeps no statistics) - without a heat pump on its own meter.
                 engine.house_hist.see(now, engine.house_without_extra(f.get("house")))
-                if st.get("things"):
+                if st.get("things") or engine.things.owns():
                     # in shadow nothing is switched: the things act only when Energy Pilot controls something
                     engine.things.registry = getattr(controller, "registry", None) or []  # a water heater's own temperature
-                    await engine.things.tick(ha, st, now, price, sell, f.get("grid"), act=any(controller.mode(p) == "control" for p in controller.parts()))
+                    await engine.things.tick(ha, st, now, price, sell, f.get("grid"), act=any(controller.mode(p) == "control" for p in controller.parts()),
+                                             flow=f, temp=((engine.weather.at(now) or {}).get("temp") if engine.weather else None),
+                                             has_bat=bool(overview.role("battery_soc") or overview.role("battery_power")))
                     if engine.things.replan:  # a machine was just paused: its start time now
                         engine.things.replan = False
                         engine.run()

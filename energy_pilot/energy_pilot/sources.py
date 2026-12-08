@@ -104,6 +104,28 @@ class Weather:
 DEFAULT_TARIFF = {"low": 0.115, "high": 0.346, "peak": 1.038}  # Radius 2026, roughly - the user can adjust
 TARIFF_HOURS = {h: ("low" if h < 6 else "peak" if 17 <= h < 21 else "high") for h in range(24)}
 
+# Outside Denmark: the grid's transfer price by day and by night (Finland, Sweden, Norway …), on top of spot. The night
+# hours are the country's usual ones unless the user sets their own.
+NIGHT_HOURS = {"FI": (22, 7), "SE": (22, 6), "NO": (22, 6)}
+
+
+def transfer_at(s: dict[str, Any], hour: int, country: str | None = None) -> float | None:
+    """The transfer price this hour (per kWh, before VAT) - None when no day or night price is set."""
+    t = s.get("transfer") or {}
+    try:
+        day, night = float(t.get("day") or 0), float(t.get("night") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not day and not night:
+        return None
+    f, to = NIGHT_HOURS.get((country or COUNTRY or "").upper(), (22, 7))
+    try:
+        f, to = int(t.get("from", f)), int(t.get("to", to))
+    except (TypeError, ValueError):
+        pass
+    is_night = (hour >= f or hour < to) if f > to else (f <= hour < to)
+    return night if is_night else day
+
 
 # Bidding zones per country (day-ahead prices), and VAT on electricity.
 ZONES = {
@@ -133,6 +155,12 @@ def price_area(lat: float, lon: float, country: str | None = None) -> str:
     return (ZONES.get(country) or ["DE-LU"])[0]
 
 
+# Fetched once a day from Energinet's price list (gridco.py), when the house is in Denmark: the duty and Energinet's two
+# tariffs in force now, and the grid company's hourly tariff once it is known - so the own price follows new rates by
+# itself. Empty: the numbers below.
+LIVE_DK: dict[str, Any] = {}
+
+
 def consumer_price(spot_mwh: float, hour: int, s: dict[str, Any], country: str | None = None) -> float:
     """What a kWh costs at home: spot + grid tariff + taxes + markup, with VAT. Spot in the local currency per MWh.
     Denmark has its tariff model built in; elsewhere the user says what is added (default: VAT only)."""
@@ -140,10 +168,15 @@ def consumer_price(spot_mwh: float, hour: int, s: dict[str, Any], country: str |
     vat = float(s.get("vat", VAT.get(country, 0.2)))
     if country == "DK":
         tariff = {**DEFAULT_TARIFF, **(s.get("tariff") or {})}
-        extra = tariff[TARIFF_HOURS[hour]] + float(s.get("system_tariff", 0.072)) + float(s.get("elafgift", 0.008)) + float(s.get("markup", 0.012))
+        dso = LIVE_DK.get("dso") if not s.get("tariff") else None  # the user's own tariff wins
+        grid = dso[hour] if dso and len(dso) == 24 else tariff[TARIFF_HOURS[hour]]
+        # Energinet: the system tariff and the transmission tariff (both - the second was missing before 0.150)
+        tso = LIVE_DK["system"] + LIVE_DK["transmission"] if "system" in LIVE_DK and "transmission" in LIVE_DK else 0.115
+        extra = grid + float(s.get("system_tariff", tso)) + float(s.get("elafgift", LIVE_DK.get("elafgift", 0.008))) + float(s.get("markup", 0.012))
     else:
         tariff = {"low": 0.0, "high": 0.0, "peak": 0.0, **(s.get("tariff") or {})}
-        extra = tariff[TARIFF_HOURS[hour]] + float(s.get("markup", 0.0))
+        tr = transfer_at(s, hour, country)  # day/night transfer - else the old three fields (kept for who has them)
+        extra = (tr if tr is not None else tariff[TARIFF_HOURS[hour]]) + float(s.get("markup", 0.0))
     return round((spot_mwh / 1000 + extra) * (1 + vat), 4)
 
 
@@ -181,7 +214,8 @@ async def fetch_prices(session: Any, area: str, tz: ZoneInfo, s: dict[str, Any],
                 continue
             t = datetime.fromtimestamp(ts, tz)
             out.append({"start": t.isoformat(), "end": (t + timedelta(seconds=step)).isoformat(),
-                        "price": consumer_price(eur * rate, t.hour, s, country_of(area))})
+                        "price": consumer_price(eur * rate, t.hour, s, country_of(area)),
+                        "spot": round(eur * rate / 1000, 5)})  # the raw market price per kWh (a feed-in that follows it)
         return out
     start = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0)
     params = {"start": start.strftime("%Y-%m-%dT%H:%M"), "end": (start + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M"),
@@ -195,7 +229,8 @@ async def fetch_prices(session: Any, area: str, tz: ZoneInfo, s: dict[str, Any],
         spot = r.get("DayAheadPriceDKK")
         if spot is None:
             continue
-        out.append({"start": t.isoformat(), "end": (t + timedelta(minutes=15)).isoformat(), "price": consumer_price(spot, t.hour, s, "DK")})
+        out.append({"start": t.isoformat(), "end": (t + timedelta(minutes=15)).isoformat(), "price": consumer_price(spot, t.hour, s, "DK"),
+                    "spot": round(spot / 1000, 5)})
     return out
 
 
@@ -300,6 +335,9 @@ def _minutes(text: str) -> int:
     return h * 60 + m
 
 
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
 def tou_price(plan: dict[str, Any], when: datetime) -> float:
     """The price at a moment from a plan: the first period that covers it, else the default."""
     m = when.hour * 60 + when.minute
@@ -308,6 +346,8 @@ def tou_price(plan: dict[str, Any], when: datetime) -> float:
         days = p.get("days", "all")
         if (days == "weekdays" and weekend) or (days == "weekends" and not weekend):
             continue
+        if days in WEEKDAYS and WEEKDAYS.index(days) != when.weekday():
+            continue  # one day of the week only ("sun": a free Sunday afternoon)
         months = p.get("months")
         if months and when.month not in months:
             continue

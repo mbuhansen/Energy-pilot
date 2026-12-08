@@ -58,17 +58,19 @@ ROLES: dict[str, dict[str, Any]] = {
     "ev_manual": {"known": ["input_boolean.bil_lad_manuelt"], "class": None, "words": []},
     "ev_ready": {"known": ["input_datetime.bil_klar_tid"], "class": None, "words": []},
     "ev_cap": {"known": ["input_number.bil_lad_loft_kwh"], "class": None, "words": []},
+    # A calendar for time away (away.py): its events are hours with nobody home. Only when chosen.
+    "away_calendar": {"known": [], "class": None, "words": []},
 }
 
 NOTES = {  # a short line under "Right now" when something automatic changes the plan
-    "da": {"away": "Ingen hjemme – planen regner med lavt forbrug, til nogen kommer hjem", "cold": "Batteriet er koldt og lader langsommere – planen tager højde for det", "power_down": "Octopus-session meldt til – batteriet gemmer strøm til den", "axle": "Axle-event: batteriet fyldes inden, og Axle styrer det under eventet", "axle_import": "Axle-event: strømmen er gratis i den tid, og batteriet lader", "power_up": "Gratis strøm fra Octopus – batteriet og bilen lader i den tid"},
-    "en": {"away": "Nobody home – the plan counts on low use until someone is back", "cold": "The battery is cold and charges slower – the plan allows for it", "power_down": "Octopus session joined – the battery keeps power for it", "axle": "Axle grid event – the battery is full for it, and Axle runs it during the event", "axle_import": "Axle import event – power is free in that time, and the battery charges", "power_up": "Free power from Octopus – the battery and the car charge in that time"},
-    "de": {"away": "Niemand zu Hause – der Plan rechnet mit wenig Verbrauch, bis jemand zurück ist", "cold": "Die Batterie ist kalt und lädt langsamer – der Plan berücksichtigt das", "power_down": "Octopus-Session angemeldet – die Batterie hält Strom dafür bereit", "axle": "Axle-Netzereignis – die Batterie ist voll dafür, und Axle steuert sie währenddessen", "axle_import": "Axle-Bezugsereignis – Strom ist in der Zeit kostenlos, die Batterie lädt", "power_up": "Kostenloser Strom von Octopus – Batterie und Auto laden in der Zeit"},
-    "fr": {"away": "Personne à la maison – le plan compte sur une faible consommation jusqu'au retour", "cold": "La batterie est froide et charge plus lentement – le plan en tient compte", "power_down": "Session Octopus rejointe – la batterie garde de l\'énergie pour elle", "axle": "Événement réseau Axle – la batterie est pleine pour lui, et Axle la pilote pendant ce temps", "axle_import": "Événement Axle de consommation – l\'électricité est gratuite pendant ce temps, la batterie charge", "power_up": "Électricité gratuite d\'Octopus – la batterie et la voiture chargent pendant ce temps"},
-    "nl": {"away": "Niemand thuis – het plan rekent op weinig verbruik tot er iemand terug is", "cold": "De batterij is koud en laadt langzamer – het plan houdt er rekening mee", "power_down": "Octopus-sessie aangemeld – de batterij houdt stroom ervoor vast", "axle": "Axle-netevent – de batterij is er vol voor, en Axle stuurt hem tijdens het event", "axle_import": "Axle-afname-event – stroom is in die tijd gratis, de batterij laadt", "power_up": "Gratis stroom van Octopus – de batterij en de auto laden in die tijd"},
-    "sv": {"away": "Ingen hemma – planen räknar med låg förbrukning tills någon är tillbaka", "cold": "Batteriet är kallt och laddar långsammare – planen tar hänsyn till det", "power_down": "Octopus-session anmäld – batteriet sparar el till den", "axle": "Axle-nätevent – batteriet är fullt till det, och Axle styr det under eventet", "axle_import": "Axle-importevent – elen är gratis under den tiden, och batteriet laddar", "power_up": "Gratis el från Octopus – batteriet och bilen laddar under den tiden"},
-    "nb": {"away": "Ingen hjemme – planen regner med lavt forbruk til noen er tilbake", "cold": "Batteriet er kaldt og lader saktere – planen tar hensyn til det", "power_down": "Octopus-økt påmeldt – batteriet sparer strøm til den", "axle": "Axle-nettevent – batteriet er fullt til det, og Axle styrer det under eventet", "axle_import": "Axle-importevent – strømmen er gratis i den tiden, og batteriet lader", "power_up": "Gratis strøm fra Octopus – batteriet og bilen lader i den tiden"},
-    "it": {"away": "Nessuno a casa – il piano conta su consumi bassi finché qualcuno non rientra", "cold": "La batteria è fredda e si carica più lentamente – il piano ne tiene conto", "power_down": "Sessione Octopus confermata – la batteria tiene energia da parte per quel momento", "axle": "Evento di rete Axle – la batteria sarà piena e durante l'evento la gestisce Axle", "axle_import": "Evento di prelievo Axle – in quel periodo l'energia è gratis e la batteria si carica", "power_up": "Energia gratis da Octopus – in quel periodo si caricano la batteria e l'auto"},
+    "da": {"away_cal": "Væk i kalenderen – planen regner med lavt forbrug i den tid", "away": "Ingen hjemme – planen regner med lavt forbrug, til nogen kommer hjem", "cold": "Batteriet er koldt og lader langsommere – planen tager højde for det", "power_down": "Octopus-session meldt til – batteriet gemmer strøm til den", "axle": "Axle-event: batteriet fyldes inden, og Axle styrer det under eventet", "axle_import": "Axle-event: strømmen er gratis i den tid, og batteriet lader", "power_up": "Gratis strøm fra Octopus – batteriet og bilen lader i den tid"},
+    "en": {"away_cal": "Away in the calendar – the plan counts on low use for that time", "away": "Nobody home – the plan counts on low use until someone is back", "cold": "The battery is cold and charges slower – the plan allows for it", "power_down": "Octopus session joined – the battery keeps power for it", "axle": "Axle grid event – the battery is full for it, and Axle runs it during the event", "axle_import": "Axle import event – power is free in that time, and the battery charges", "power_up": "Free power from Octopus – the battery and the car charge in that time"},
+    "de": {"away_cal": "Im Kalender abwesend – der Plan rechnet in der Zeit mit wenig Verbrauch", "away": "Niemand zu Hause – der Plan rechnet mit wenig Verbrauch, bis jemand zurück ist", "cold": "Die Batterie ist kalt und lädt langsamer – der Plan berücksichtigt das", "power_down": "Octopus-Session angemeldet – die Batterie hält Strom dafür bereit", "axle": "Axle-Netzereignis – die Batterie ist voll dafür, und Axle steuert sie währenddessen", "axle_import": "Axle-Bezugsereignis – Strom ist in der Zeit kostenlos, die Batterie lädt", "power_up": "Kostenloser Strom von Octopus – Batterie und Auto laden in der Zeit"},
+    "fr": {"away_cal": "Absent selon le calendrier – le plan compte sur une faible consommation pendant ce temps", "away": "Personne à la maison – le plan compte sur une faible consommation jusqu'au retour", "cold": "La batterie est froide et charge plus lentement – le plan en tient compte", "power_down": "Session Octopus rejointe – la batterie garde de l\'énergie pour elle", "axle": "Événement réseau Axle – la batterie est pleine pour lui, et Axle la pilote pendant ce temps", "axle_import": "Événement Axle de consommation – l\'électricité est gratuite pendant ce temps, la batterie charge", "power_up": "Électricité gratuite d\'Octopus – la batterie et la voiture chargent pendant ce temps"},
+    "nl": {"away_cal": "Weg volgens de agenda – het plan rekent in die tijd op weinig verbruik", "away": "Niemand thuis – het plan rekent op weinig verbruik tot er iemand terug is", "cold": "De batterij is koud en laadt langzamer – het plan houdt er rekening mee", "power_down": "Octopus-sessie aangemeld – de batterij houdt stroom ervoor vast", "axle": "Axle-netevent – de batterij is er vol voor, en Axle stuurt hem tijdens het event", "axle_import": "Axle-afname-event – stroom is in die tijd gratis, de batterij laadt", "power_up": "Gratis stroom van Octopus – de batterij en de auto laden in die tijd"},
+    "sv": {"away_cal": "Borta enligt kalendern – planen räknar med låg förbrukning under den tiden", "away": "Ingen hemma – planen räknar med låg förbrukning tills någon är tillbaka", "cold": "Batteriet är kallt och laddar långsammare – planen tar hänsyn till det", "power_down": "Octopus-session anmäld – batteriet sparar el till den", "axle": "Axle-nätevent – batteriet är fullt till det, och Axle styr det under eventet", "axle_import": "Axle-importevent – elen är gratis under den tiden, och batteriet laddar", "power_up": "Gratis el från Octopus – batteriet och bilen laddar under den tiden"},
+    "nb": {"away_cal": "Borte i kalenderen – planen regner med lavt forbruk i den tiden", "away": "Ingen hjemme – planen regner med lavt forbruk til noen er tilbake", "cold": "Batteriet er kaldt og lader saktere – planen tar hensyn til det", "power_down": "Octopus-økt påmeldt – batteriet sparer strøm til den", "axle": "Axle-nettevent – batteriet er fullt til det, og Axle styrer det under eventet", "axle_import": "Axle-importevent – strømmen er gratis i den tiden, og batteriet lader", "power_up": "Gratis strøm fra Octopus – batteriet og bilen lader i den tiden"},
+    "it": {"away_cal": "Via secondo il calendario – il piano conta su consumi bassi in quel periodo", "away": "Nessuno a casa – il piano conta su consumi bassi finché qualcuno non rientra", "cold": "La batteria è fredda e si carica più lentamente – il piano ne tiene conto", "power_down": "Sessione Octopus confermata – la batteria tiene energia da parte per quel momento", "axle": "Evento di rete Axle – la batteria sarà piena e durante l'evento la gestisce Axle", "axle_import": "Evento di prelievo Axle – in quel periodo l'energia è gratis e la batteria si carica", "power_up": "Energia gratis da Octopus – in quel periodo si caricano la batteria e l'auto"},
 }
 
 DECISIONS = {
@@ -169,6 +171,14 @@ def _watts(state: dict | None) -> float | None:
     return v * 1000 if unit.lower() == "kw" else v
 
 
+def hourly_avg(prices: dict[datetime, float]) -> dict[datetime, float]:
+    """Quarter (or half) hour prices as the hour's average, at the hour's start - for a supplier that bills per hour."""
+    buckets: dict[datetime, list[float]] = {}
+    for dt, v in prices.items():
+        buckets.setdefault(dt.replace(minute=0, second=0, microsecond=0), []).append(v)
+    return {k: round(sum(b) / len(b), 5) for k, b in sorted(buckets.items())}
+
+
 class Overview:
     def __init__(self, ha: Any, data_dir: Path) -> None:
         self.ha = ha
@@ -209,8 +219,8 @@ class Overview:
             if key == "roles":
                 self.settings.setdefault("roles", {}).update({k: v for k, v in value.items() if k in ROLES})
             elif key in ("battery_kwh", "import_limit_kw", "fuse_a", "language", "setup_done", "style", "price_area", "tariff", "markup", "price_source", "tou", "vat", "battery_min_soc", "grid_charge",
-                         "sell", "sell_price", "sell_fee", "solar_value", "ev_in_house", "battery_sign", "grid_sign", "grid_noise", "ev_follow_sun", "ev_fuse_guard",
-                         "battery_export", "battery_no_export_cheap", "scene_fx", "battery_wear", "battery_care", "battery_type", "battery_price", "fuse_ok", "own_history", "things", "things_dismissed", "power_tariff_price", "power_tariff_kind", "power_tariff_hours", "battery_grid_max", "export_limit_kw", "agile_region", "restore_values", "hand_back_due", "owner_settings", "owner_pending", "battery_control_device",
+                         "sell", "sell_price", "sell_fee", "sell_market", "sell_extra", "price_hourly", "transfer", "sell_bonus_pct", "sell_bonus_from", "sell_bonus_to", "solar_value", "ev_in_house", "battery_sign", "grid_sign", "grid_noise", "app_links", "ev_follow_sun", "ev_fuse_guard",
+                         "battery_export", "battery_no_export_cheap", "scene_fx", "battery_wear", "battery_care", "battery_type", "battery_price", "fuse_ok", "fuse_peak_ok", "own_history", "things", "things_dismissed", "power_tariff_price", "power_tariff_kind", "power_tariff_hours", "power_tariff_cover", "power_tariff_area", "power_tariff_tiers", "power_tariff_source", "power_tariff_floor", "power_tariff_lookup", "power_tariff_price_off", "power_tariff_peaks", "power_tariff_ref", "power_tariff_checked", "battery_grid_max", "export_limit_kw", "agile_region", "restore_values", "hand_back_due", "owner_settings", "owner_pending", "battery_control_device",
                          "offgrid", "reserve_soc", "emergency_soc", "gen_stop_soc", "gen_charge_kw", "gen_min_run_h",
                          "quiet_gen_from", "quiet_gen_to", "battery_charge_kw", "battery_discharge_kw", "ev_mode", "charger_kw", "ev_need_kwh",
                          "quiet_from", "quiet_to", "quiet_battery", "quiet_car",
@@ -232,7 +242,7 @@ class Overview:
                          # the session meter at plug-in (async_plug_marks)
                          "plug_marks", "sell_sun",
                          # which savings the card shows (battery / sun and battery)
-                         "saved_view", "report_notes", "home_cards",
+                         "saved_view", "report_notes", "home_cards", "grid_gln",
                          # "No thanks" on the automatic-updates card (autoupdate.py)
                          "battery_once", "reg_single", "profile_shared", "autoupdate_no", "night_update", "night_update_seen", "trial", "trial_done", "trial_done_seen", "ready_no"):
                 self.settings[key] = value
@@ -259,6 +269,10 @@ class Overview:
     def grid_sign_found(self) -> int | None:
         """Found from the house's own balance: with the battery resting, what the grid gives is house - sun."""
         e_now = self.role("grid_power") if getattr(self, "ha", None) is not None else None
+        if e_now and self._battery_unmeasured():
+            # the balance can't tell with a battery whose power isn't read - and what it found before may be wrong
+            reg = getattr(getattr(self, "controller", None), "_ent_reg", None) or {}
+            return -1 if (reg.get(e_now) or {}).get("platform") in GRID_SELL_PLUS else None
         if getattr(self, "_grid_votes_for", e_now) != e_now and hasattr(self, "_grid_votes"):
             self._grid_votes.clear()  # another meter: its own sign is found afresh
         self._grid_votes_for = e_now
@@ -286,9 +300,18 @@ class Overview:
             return -1
         return None
 
+    def _battery_unmeasured(self) -> bool:
+        """A home battery (its level is read) without its power - nor a charge/discharge pair, nor extra batteries' power."""
+        try:
+            return bool(self.role("battery_soc")) and not self.role("battery_power") and not self.battery_pair()
+        except Exception:  # noqa: BLE001
+            return False
+
     def _watch_grid(self, raw: float | None, house: float | None, pv: float | None, batt: float | None, ev: float | None) -> None:
         if raw is None or house is None or pv is None or (batt is not None and abs(batt) > 150) or abs(raw) < 150:
             return
+        if batt is None and self._battery_unmeasured():
+            return  # a battery whose power isn't read: it may be giving the house what the grid seems to (#121, a Powerwall)
         expected = house - pv + (0.0 if (self.engine and self.engine.ev_in_house()) else (ev or 0.0))
         if abs(expected) < 150:
             return
@@ -340,11 +363,12 @@ class Overview:
         attrs = (self.ha.states.get(e) or {}).get("attributes") or {}
         return (reg.get(e) or {}).get("platform") == "nordpool" and "raw_today" not in attrs
 
-    def spot_extra(self) -> tuple[float, float]:
-        """(added per kWh, VAT) for a bare spot price sensor - nothing for any other."""
+    def spot_extra(self) -> tuple[Any, float]:
+        """(added per kWh, VAT) for a bare spot price sensor - nothing for any other. With a day/night transfer price
+        what is added depends on the hour: then a function of the slot's time."""
         if not self.bare_spot():
             return 0.0, 0.0
-        from .sources import VAT
+        from .sources import VAT, transfer_at
 
         country = str(self.ha.config.get("country") or "").upper()
         try:
@@ -352,6 +376,10 @@ class Overview:
             vat = float(self.settings.get("vat", VAT.get(country, 0.2)))
         except (TypeError, ValueError):
             return 0.0, 0.0
+        if country != "DK" and transfer_at(self.settings, 12, country) is not None:
+            tz = ZoneInfo(self.ha.config.get("time_zone") or "UTC")
+            st = self.settings
+            return (lambda t: add + (transfer_at(st, t.astimezone(tz).hour, country) or 0.0)), vat
         return add, vat
 
     def price_scale(self) -> float:
@@ -504,7 +532,7 @@ class Overview:
         # New Zealand had no plan for weeks this way, and the shadow days never started.)
         chosen = (self.settings.get("roles") or {}).get(name)
         states = self.ha.states
-        if name in ("sell_price", "generator_switch", "generator_running", "other_power", "extra_load", "extra_load_power") and not chosen:
+        if name in ("sell_price", "generator_switch", "generator_running", "other_power", "extra_load", "extra_load_power", "away_calendar") and not chosen:
             return None  # a changing feed-in price only when the user picks one
         if isinstance(chosen, list):  # several (solar arrays): the first stands for them where only one fits
             chosen = next((e for e in chosen if e in states), None)
@@ -512,13 +540,37 @@ class Overview:
             return None  # switched off by the user
         if name == "battery_soc" and chosen in self._phones():
             chosen = None  # a phone's battery is never the house battery (one was picked, and nothing was controlled)
-        if chosen and chosen in states and not (name in ("price", "sell_price") and chosen.split(".")[0] not in PRICE_DOMAINS):
+        if chosen and chosen in states and not (name in ("price", "sell_price") and chosen.split(".")[0] not in PRICE_DOMAINS) \
+                and not (hasattr(self, "_unfit") and self._unfit(name, chosen)):
             return chosen  # (a price is never an update, a button or a switch - such a pick is passed over)
         if name in GUARDED_ROLES and self._gone(name) and self._controlling():
             # The user's own sensor is gone (renamed, removed): while Energy Pilot steers the battery it doesn't guess
             # another meter - the battery runs as normal until the sensor is back or chosen again (control._guard).
             return None
         return self.role_found(name)
+
+    def _unfit(self, name: str, entity: str) -> bool:
+        """A pick that can't be this role (its unit says so: a power in W as the feed-in price, a session's kWh as the
+        car's power, the battery's health as its level): passed over - checks.py tells the user."""
+        from .detect import fits_role
+
+        if name not in ("price", "sell_price", "battery_soc", "battery_power", "pv_power", "grid_power", "house_power",
+                        "ev_power", "ev_plug", "ev_soc"):
+            return False
+        reg = getattr(getattr(self, "controller", None), "_ent_reg", None) or {}
+        try:
+            return not fits_role(name, entity, (self.ha.states.get(entity) or {}).get("attributes") or {}, (reg.get(entity) or {}).get("platform"))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def unfit_picks(self) -> list[tuple[str, str]]:
+        """(role, entity) for each of the user's own picks that is passed over as unfit."""
+        out = []
+        for name, chosen in (self.settings.get("roles") or {}).items():
+            for e in (chosen if isinstance(chosen, list) else [chosen]):
+                if isinstance(e, str) and e and e in self.ha.states and self._unfit(name, e):
+                    out.append((name, e))
+        return out
 
     def _gone(self, name: str) -> list[str]:
         """The sensor(s) the user chose for this role when none of them is in Home Assistant any more ([] otherwise)."""
@@ -623,6 +675,8 @@ class Overview:
                     from . import extraload
 
                     guess = domain == "sensor" and extraload.usable(s)  # only sensors that carry a forecast
+                if name == "away_calendar":
+                    guess = domain == "calendar"  # every calendar, none picked by itself
                 if cls is None and not guess:
                     continue
                 rows.append({"entity_id": e, "name": a.get("friendly_name") or e, "guess": guess})
@@ -632,8 +686,16 @@ class Overview:
             for e in self.role_all(name):
                 if not any(r["entity_id"] == e for r in rows):
                     rows.append({"entity_id": e, "name": (self.ha.states[e].get("attributes") or {}).get("friendly_name") or e, "guess": True})
+            # The user's own pick stays in the list, even one passed over as unfit (shown first: what they chose)
+            picked = (self.settings.get("roles") or {}).get(name)
+            picked = [e for e in (picked if isinstance(picked, list) else [picked]) if isinstance(e, str) and e in self.ha.states
+                      and not (name == "battery_soc" and e in self._phones())  # (a phone is never offered as the house battery,
+                      and not (name in ("price", "sell_price") and e.split(".")[0] not in PRICE_DOMAINS)]  # nor an update as a price)
+            for e in picked:
+                if not any(r["entity_id"] == e for r in rows):
+                    rows.append({"entity_id": e, "name": (self.ha.states[e].get("attributes") or {}).get("friendly_name") or e, "guess": True})
             # Best guesses first, then the rest by name.
-            out[name] = sorted(rows, key=lambda r: (not r.get("guess"), str(r["name"]).lower()))[:150]
+            out[name] = sorted(rows, key=lambda r: (r["entity_id"] not in picked, not r.get("guess"), str(r["name"]).lower()))[:150]
         return out
 
     def all_sensors(self) -> list[dict[str, str]]:
@@ -674,7 +736,8 @@ class Overview:
         if more := batteries.extras(self.settings):
             # More than one battery: the plan sees one - the level weighted by size, the powers added up.
             main = {"name": "", "soc": soc, "power": batt, "kwh": self.main_battery_kwh()}
-            others = [batteries.read(st, b) for b in more]
+            votes = ((self.engine.learning.state.get("battery_signs") if self.engine else None) or {})
+            others = [batteries.read(st, b, batteries.sign_found(votes.get(b.get("power") or ""))) for b in more]
             soc, batt = batteries.combine(main, others)
             packs = [main] + others
         grid = self.scaled("grid_power", _watts(st.get(r["grid_power"])) if r["grid_power"] else None)
@@ -694,6 +757,14 @@ class Overview:
         cars = [chargers.read(st, c, self.settings.get("plug_marks")) for c in chargers.live(self.settings)] or None
         if cars and any(c["power"] is not None for c in cars):
             ev = (ev or 0.0) + sum(c["power"] or 0.0 for c in cars)  # all the chargers: shown and taken out of the house together
+        ev_est, measured_grid_now = False, grid is not None
+        if r["ev_power"] and not cars and grid is not None and self._cloud_ev_stale(ev, (pv or 0) + grid - (batt or 0)):
+            ev = 0.0
+        if r["ev_power"] and plug and not cars and (ev or 0) < 200 and grid is not None and measured_grid_now:
+            # A car measured only through its maker's cloud (MySkoda, Tesla, VW …) can show 0 for many minutes while it
+            # charges (#107): the charger's own power is taken when the car says it charges and the house really uses it
+            if (guess := self._ev_guess(st, r["ev_power"], (pv or 0) + grid - (batt or 0))) is not None:
+                ev, ev_est = guess, True
         # Positive battery = charging (Growatt reports discharge as negative). Grid: positive = buying.
         if house is not None and ev and self.engine and self.engine.ev_in_house():
             house = max(0.0, house - ev)  # the car is in the house's sensor: it is shown (and planned) on its own
@@ -704,10 +775,45 @@ class Overview:
             house = max(0.0, (pv or 0) + (grid or 0) - (batt or 0) - (ev or 0))  # what's left is the house
         return {
             "pv": pv, "sun": sun, "other": other, "house": house, "battery": batt, "soc": soc, "grid": grid, "ev": ev, "plug": plug,
-            "batteries": packs, "cars": cars, "grid_measured": measured_grid,
+            "batteries": packs, "cars": cars, "grid_measured": measured_grid, "ev_est": ev_est,
             "has": {"pv": pv is not None, "battery": soc is not None or batt is not None, "grid": grid is not None,
                     "ev": r["ev_power"] is not None or r["ev_plug"] is not None},
         }
+
+    def ev_cloud(self) -> str | None:
+        """The car's power sensor comes from a car maker's cloud (MySkoda, Tesla …), not a charger on the wall: its
+        "charging state" entity on the same car, if it has one (else "")."""
+        from .detect import CAR_PLATFORMS
+
+        e = self.roles().get("ev_power")
+        reg = getattr(self.controller, "_ent_reg", None) or {} if self.controller else {}
+        me = reg.get(e) if e else None
+        if not me or me.get("platform") not in CAR_PLATFORMS or me.get("platform") in ("evcc_intg", "ocpp"):
+            return None
+        for x in reg.values():
+            if x.get("device_id") and x.get("device_id") == me.get("device_id") and x["entity_id"].startswith("sensor.") \
+                    and re.search(r"charg(ing|e)_(state|status)$", str(x.get("translation_key") or x["entity_id"])):
+                return x["entity_id"]
+        return ""
+
+    def _cloud_ev_stale(self, ev: float | None, used_w: float) -> bool:
+        """A car maker's cloud lags the other way too: 5 kW minutes after the car stopped, more than the whole house
+        takes from the meters (#107). The car can't use more than that - it isn't charging."""
+        return bool(ev) and ev > used_w + 300 and self.ev_cloud() is not None
+
+    def _ev_guess(self, st: dict[str, Any], ev_entity: str, used_w: float) -> float | None:
+        """The car's power when its own sensor lags (a car maker's cloud): its "charging state" says charging and the
+        house uses at least most of the charger's power. Else None."""
+        state_e = self.ev_cloud()
+        if not state_e:
+            return None
+        try:
+            kw = float(self.engine.charger_kw() if self.engine and hasattr(self.engine, "charger_kw") else self.settings.get("charger_kw") or 0)
+        except (TypeError, ValueError):
+            return None
+        if kw <= 0 or used_w < kw * 800 or str((st.get(state_e) or {}).get("state", "")).lower() != "charging":
+            return None
+        return min(kw * 1000, used_w)
 
     def engine_decision(self, lang: str) -> dict[str, Any] | None:
         b = ((self.engine.result if self.engine else None) or {}).get("battery")
@@ -717,7 +823,9 @@ class Overview:
         first = (b.get("steps") or [{}])[0]
         if key == "FREE_HOLD" and (first.get("grid") or 0) < -0.01 and self.sell_sun() and self.controller and self.controller.can_block_sun():
             key = "SELL_SUN"  # the sun's surplus is sold, not stored
-        if ((self.flow() or {}).get("ev") or 0) > 1000 and key in ("FREE_DISCHARGE", "FREE_HOLD"):
+        if getattr(self.controller, "car_hold", False) and key in ("FREE_DISCHARGE", "FREE_HOLD"):
+            key = "CAR_GRID"  # a charger Energy Pilot doesn't control: the battery is kept for the house (control.intents)
+        elif ((self.flow() or {}).get("ev") or 0) > 1000 and key in ("FREE_DISCHARGE", "FREE_HOLD"):
             key = "CAR_HELP" if key == "FREE_DISCHARGE" else "CAR_GRID"  # the car charging: what the battery does for it
         text, kind = DECISIONS.get(lang, DECISIONS["en"]).get(key) or DECISIONS["en"][key]
         notes = NOTES.get(lang, NOTES["en"])
@@ -782,12 +890,32 @@ class Overview:
         except Exception:  # noqa: BLE001
             return None
         if r is not None:
+            self._steady_until(r, now)
             try:
                 r["stats"] = self.engine.battstats.summary(now, b.min_soc) if getattr(self.engine, "battstats", None) else None
                 r["sun_share"] = self.engine.ledger.summary(now).get("sun_share")
             except Exception:  # noqa: BLE001
                 pass
         return r
+
+    def _steady_until(self, r: dict[str, Any], now: datetime) -> None:
+        """The battery's "lasts until" in 10-minute steps - and, when it is empty, the time it became empty (not "now"
+        on every round, which made the sensor change every 15 seconds). The house's use to 0.1 kW, for the same reason."""
+        if isinstance(r.get("house_kw"), (int, float)):
+            r["house_kw"] = round(r["house_kw"], 1)
+        if r.get("empty"):
+            since = getattr(self, "_empty_since", None)
+            if not since:
+                since = self._empty_since = now.replace(second=0, microsecond=0).isoformat()
+            r["until"], r["hours"] = since, 0.0
+            return
+        self._empty_since = None
+        if r.get("until"):
+            t = datetime.fromisoformat(r["until"])
+            t = t.replace(second=0, microsecond=0) - timedelta(minutes=t.minute % 10)
+            r["until"], r["hours"] = t.isoformat(), round(max(0.0, (t - now).total_seconds() / 3600), 1)
+        elif r.get("hours") is not None:
+            r["hours"] = round(r["hours"], 1)
 
     def _sky(self) -> dict[str, Any] | None:
         """Sunset and sunrise, from HA's own sun."""
@@ -841,6 +969,8 @@ class Overview:
                                           (self.engine.own_prices if self.engine else []) or [], tz,
                                           (self.engine.service_prices if self.engine else []) or [], self.price_scale(),
                                           *self.spot_extra())
+        if self.settings.get("price_hourly"):
+            prices = hourly_avg(prices)  # the supplier bills each hour at its quarters' average (#118: Budget Energie)
         self.fine_prices = prices  # quarter/half-hour prices as they come - the engine plans in those slots
         if not prices and not self.settings.get("offgrid"):
             self.price_info["none"] = True  # no prices at all (the market's data is late): the battery runs as normal
@@ -940,10 +1070,12 @@ class Overview:
         by_hour: dict[str, list[str]] = {}  # the user's own choices are kept by "YYYY-MM-DDTHH" (without the offset)
         for key in hours:
             by_hour.setdefault(key[:13], []).append(key)
-        manual = self.settings.get("manual") or {}
-        for k, v in sorted(manual.items(), key=lambda kv: len(kv[0])):  # an hour first, then a half hour inside it
-            for key in (by_hour.get(k, []) if len(k) == 13 else [x for x in by_hour.get(k[:13], []) if x[:16] == k]):
-                hours[key]["manual"] = v  # the user's own choice for that hour (or half hour)
+        for k, v in (self.settings.get("manual") or {}).items():
+            for key in by_hour.get(k[:13], []):
+                if len(k) == 13:
+                    hours[key]["manual"] = v  # the user's own choice for that hour
+                else:  # … or for one half of it ("…T19:30", a half-hourly tariff): the row is the whole hour
+                    hours[key].setdefault("manual_half", {})[k[14:16]] = v
         for part, own in (self.settings.get("car_manual") or {}).items():
             for k, v in (own or {}).items() if isinstance(own, dict) else ():
                 for key in by_hour.get(k, []):
@@ -955,10 +1087,20 @@ class Overview:
         sells = self.engine.sell_prices() if self.engine and hasattr(self.engine, "sell_prices") else {}
         fixed_sell = (self.engine.sell_fixed() if self.engine and hasattr(self.engine, "sell_fixed")
                       else float(self.settings.get("sell_price") or 0) if self.settings.get("sell") else 0.0)
+        from .engine import shown_action
+
+        sun_sold = self.sell_sun()
         for st in (res.get("battery") or {}).get("steps", []):
+            st = {**st, "action": shown_action(st, sun_sold)}  # a hold that buys nothing runs normally (#97)
             if (h := slot(datetime.fromisoformat(st["t"]))) is not None:
                 h["soc"] = st["soc"]
                 h["grid"] = round(h.get("grid", 0.0) + float(st.get("grid") or 0.0), 3)
+                if "sun" in st:  # the sun and the house the plan counts on (after its corrections): the table adds up
+                    h["p_sun"] = round(h.get("p_sun", 0.0) + float(st["sun"]), 3)
+                    h["p_house"] = round(h.get("p_house", 0.0) + float(st["house"]), 3)
+                    h["p_slots"] = h.get("p_slots", 0) + 1
+                if "action" in h and h.get("action") != st["action"] and not h.get("mixed"):
+                    h["mixed"] = True  # the quarters of the hour do different things
                 if st["action"] != "hold" or "action" not in h:
                     h["action"] = st["action"]
                 if "sell" not in h and self.engine is not None and hasattr(self.engine, "sell_at"):
@@ -1061,7 +1203,7 @@ class Overview:
                 "cap_max": ((st.get(r["ev_cap"]) or {}).get("attributes") or {}).get("max") if r["ev_cap"] else None,
                 "session_kwh": chargers.session(st, r["ev_session"], r["ev_plug"],
                                                 (self.settings.get("plug_marks") or {}).get(r["ev_plug"] or "")),
-                **self._ev_soc(), "charge": self._ev_charge(),
+                **self._ev_soc(), "charge": self._ev_charge(), "today": self._ev_today(),
                 "entities": {k: r[k] for k in ("ev_manual", "ev_ready", "ev_cap", "ev_soc")}}
 
     def cars(self) -> list[dict[str, Any]] | None:
@@ -1098,6 +1240,16 @@ class Overview:
         return {"kwh": round(own["kwh"], 2), "cost": round(own.get("cost", 0.0), 2),
                 "sun": round(min(1.0, own.get("sun_kwh", 0.0) / own["kwh"]), 2)}
 
+    def _ev_today(self) -> dict[str, Any] | None:
+        """What the car charged today (all its charges): kWh, cost, the sun's share."""
+        g = getattr(self.engine, "ghosts", None) if self.engine else None
+        if not g:
+            return None
+        try:
+            return g.today("car", datetime.now(self.engine.tz))
+        except Exception:  # noqa: BLE001
+            return None
+
     def _ev_soc(self) -> dict[str, Any]:
         """The car's own level and the target it charges to (see evsoc.py)."""
         from . import evsoc
@@ -1113,7 +1265,7 @@ class Overview:
             e = self.role("ev_soc")
             st = self.settings
             size = self.engine.car_size.kwh(self.settings) if self.engine and hasattr(self.engine, "car_size") else (evsoc.DEFAULT_KWH, "guess")
-            if size[1] == "guess" and (c := evsoc.charger_kwh(self.ha.states)):
+            if size[1] in ("guess", "peers") and (c := evsoc.charger_kwh(self.ha.states)):
                 size = (c, "charger")  # what the charger (evcc) knows of the car, until it is learned or set
         soc = evsoc.num(self.ha.states.get(e)) if e else None
         return {"soc": soc, "soc_known": e is not None, "target": evsoc.target(st), "trip": bool(st.get("ev_trip")),

@@ -2,6 +2,8 @@
 
 # ⚡ Energipilot
 
+<a href="https://ko-fi.com/clahen86"><img src="https://storage.ko-fi.com/cdn/kofi3.png?v=6" height="64" alt="Giv mig en kop kaffe på ko-fi.com"></a>
+
 **Husbatteri, solceller og elbil – planlagt til den laveste pris.**<br>
 Én app til Home Assistant, der selv finder dine ting, lærer dit hjem og bliver bedre hver nat.
 
@@ -17,9 +19,9 @@
 </div>
 
 > [!TIP]
-> **🧪 Vi søger betatestere.** Alle opsætninger tæller – kun en lader, kun solceller, eller batteri + sol + bil. Især
-> folk med andre invertere og ladere end mine. [Opret et issue](https://github.com/Clahen86/Energy-pilot/issues) og
-> fortæl, hvad du har.
+> **🧪 Hjælp med at teste din inverter.** Energipilot styrer hjem hver dag. Mange invertere og ladere mærket 🧪 nedenfor
+> er bygget ud fra integrationens egen kode, men endnu ikke prøvet på rigtigt udstyr. Har du en? Kør selvtesten og
+> [opret et issue](https://github.com/Clahen86/Energy-pilot/issues) – ét tryk i appen deler det, der skal til.
 
 ## Hvorfor Energipilot
 
@@ -70,7 +72,9 @@ Automatisk opdatering er dit valg – den foreslår det kun.
 - **Sælger fra batteriet, når det betaler sig** (valgfrit) – efter tab, slid og eksportgrænse. Kan springe de billige timer over.
 - **Mål for batteriet** – "mindst 80 % kl. 7", hver dag.
 - **Regner sliddet med** – finder batteritypen (LFP, NMC, natrium, bly) og bruger aldrig batteriet for få øres gevinst.
-- **Lærer batteriet at kende** – den rigtige brugbare kapacitet, virkningsgraden og hvordan det lader langsommere tæt på fuldt.
+  Strøm købt til batteriet skal spare omkring 7 % efter tabet.
+- **Lærer batteriet at kende** – den rigtige brugbare kapacitet, hvordan det lader langsommere tæt på fuldt, og
+  virkningsgraden, målt på hele op- og afladninger og kun brugt, når den består sine egne tjek.
 - **Regner med usikker sol** – når prognosens dårlige dag ligger langt under det forventede (Solcast), regner den med
   lidt mindre sol, så en mere overskyet dag ikke efterlader batteriet for tomt.
 - **Lader skånsomt** – når timerne koster næsten det samme, fordeler den opladningen roligt i stedet for fuld kraft i én.
@@ -80,7 +84,7 @@ Automatisk opdatering er dit valg – den foreslår det kun.
 - **Holder plads til solen** – den finder selv en grænse for salg og fylder ikke batteriet med købt strøm før en solrig
   dag, hvor solen ellers ville gå tabt.
 - **Dine egne timer** – tryk på en time i planen og vælg *Lad her*, *Sælg her* eller *Gem strømmen*. Planen planlægger
-  resten omkring den; *Automatisk* giver timen tilbage.
+  resten omkring den; *Automatisk* giver timen tilbage. Med halvtimespriser kan du vælge hele timen eller kun den ene halvdel.
 - **Octopus Power Down-sessioner** (UK) meldes til af sig selv, og batteriet gemmer strøm til dem. **Gratis strøm**
   (Power Up) planlægges som gratis, så batteriet og bilen lader i den tid.
 - **Axle Energy-events** (UK) findes gennem Home Assistants Axle-integration: batteriet er fuldt inden et
@@ -186,9 +190,21 @@ To slags prognoser side om side, og den bedste bestemmer:
 - Et panel i sidepanelet på 8 sprog, lyst og mørkt – med det rigtige vejr, årstider og højtider i energibilledet.
 - **En rolig forside**: energiflowet, hvad batteriet gør nu og næste skridt, besparelsen og bilen – resten ét tryk væk
   under *Vis mere*.
+- **Min elregning** – betalt indtil nu i måneden og hele måneden forventet: strømmen med elselskabets del og
+  abonnementerne (elselskab, netselskab, Energinet), med besparelsen foldet ind nedenunder. Netselskabet findes af sig
+  selv ud fra din elpris, sammenholdt med alle netselskabers takster i Energinets åbne prisliste – ingen adresse, ingen
+  indstillinger.
+- **Et billede at dele** – ét tryk laver et højt kort med månedens besparelse, besparelsen dag for dag og det, Energy
+  Pilot har lært om dit hus (kun det, den rent faktisk ved). Ingen navne, ingen adresse.
+
+<p align="center"><img src="docs/bill_da.png" width="380" alt="Min elregning"> <img src="docs/share_da.png" width="300" alt="Billedet at dele"></p>
+
 - **Hvad den gjorde i dag** – en tynd strimmel under planen viser time for time, hvad batteriet gjorde, med et mærke
   hvor det ikke fulgte.
 - **Dashboard-kort** til energiflow, batteri, bil og plan.
+- **På din telefon** – links, der åbner Energy Pilot direkte fra telefonens hjemmeskærm som en app, uden at logge ind i
+  Home Assistant. Giv hvert link et navn ("Min iPhone"), lad det kun se eller også ændre, og slet hvert link for sig.
+  Virker også ude via Nabu Casa eller din egen fjernadgang (kræver følge-integrationen).
 - **Sensorer** til dine egne automationer: beslutningen nu, næste opladning af batteri og bil, næste salg, **billigste
   time** (start opvaskeren der), hvad batteriet har sparet, og hvad strømmen i det kostede, **prisniveau** (billig /
   normal / dyr), **batteriets sundhed** (hvad det rummer mod det, der står på det) og **Problem** (tændt når noget skal ses på).
@@ -216,7 +232,7 @@ To slags prognoser side om side, og den bedste bestemmer:
 - **Anden produktion** – en lille vindmølle eller vandkraft: tæller med i energibalancen, bilens overskud og
   besparelsen, men holdes ude af solprognosen.
 - **Flere husbatterier** – fx SolarEdge og Victron: planlægges som ét, styres hver gennem sin egen inverter og sættes
-  til at styre hver for sig.
+  til at styre hver for sig. Det ene lader aldrig fra det andet.
 - **Flere ladebokse** – hver bil har sin egen *lad nu*, *klar kl.* og *højst*, og tilsammen holdes de under hovedsikringen.
 
   ![To batterier og to ladebokse](docs/multi_da.png)
@@ -228,8 +244,15 @@ To slags prognoser side om side, og den bedste bestemmer:
 
 - **Ingen husforbrug-sensor nødvendig** – den regner huset ud fra net, sol, batteri og bil.
 - **Enhver solprognose** – Solcast, Open-Meteo, Forecast.Solar … eller sin egen ud fra vejret og anlæggets historik.
-- **Særlige opsætninger** – flere solanlæg lægges sammen, batteriets og nettets fortegn findes selv, og en skiftende
-  salgspris kan komme fra en sensor eller din egen tarifplan (med daglig grænse).
+- **Særlige opsætninger** – flere solanlæg lægges sammen, batteriets og nettets fortegn findes selv (for hvert batteri,
+  når du har flere), og en skiftende salgspris kan komme fra en sensor, din egen tarifplan (med daglig grænse) eller
+  følge markedsprisen plus dit elselskabs eget tillæg – eller en procentbonus i de timer, du vælger (Holland fra 2027).
+- **Væk-kalender** – vælg en kalender i Home Assistant (Google, CalDAV, lokal). Dens begivenheder tæller som ingen
+  hjemme, så planen regner med lavt forbrug, før du tager af sted. Valgfri.
+- **Kvarters- eller timeafregning** – planlægger i kvarterer, hvor markedet sætter dem, eller i hele timer med *Mit
+  elselskab afregner pr. time*.
+- **Overførsel dag og nat** (uden for Danmark) – netselskabets dag- og natpris oveni spotprisen, med landets
+  sædvanlige nattimer udfyldt (Finland 22–07, Sverige og Norge 22–06).
 - **Effekttarif** (Belgien, Norge, Sverige) – holder øje med månedens top og barberer den af med batteriet.
 - **Off-grid** – generatoren bliver "nettet": den starter, før batteriet når reserven, kører længe ad gangen og altid ved nødgrænsen.
 - **Din egen AppDaemon i skygge** – kører din nuværende opsætning uændret ved siden af og viser, hvor tit de er enige.
@@ -257,15 +280,16 @@ Marketplace (HACS): [energy-pilot-companion](https://github.com/Clahen86/energy-
 Alt går gennem enhedens egen Home Assistant-integration. Ingen profil til din? Vælg selv dens kontroller – eller dine
 egne scripts – for hvert trin under Indstillinger → Husbatteri → Inverter-styring → Selv valgt. Når den består selvtesten,
 deler ét tryk den, så næste version finder den inverter af sig selv for alle (kun styringerne – ingen navne).<br>
-✅ kører i rigtig brug · 🧪 bygget ud fra integrationens egen kode, venter på en betatester med udstyret
+✅ kører i rigtig brug · 🧪 bygget ud fra integrationens egen kode, venter på at nogen med udstyret prøver det
 
 | | |
 |---|---|
-| **Inverter / batteri** | ✅ Growatt SPH (SPA) · ✅ Victron (ESS) · ✅ Deye (Solarman) · 🧪 Deye / Sunsynk (Sunsynk add-on) · 🧪 Luxpower (LuxPython) · 🧪 Solis FB00+ (SolaX Modbus) · 🧪 Victron (Home Assistant's Victron GX) · 🧪 SolaX Gen4+ (remote control) · 🧪 Canadian Solar EP Cube · ✅ GoodWe (ET/EH/BT/BH) · ✅ Alpha ESS · ✅ SolaX (SolaX Modbus) · ✅ Deye (ESPHome) · ✅ EcoFlow PowerStream · ✅ Kostal (Modbus control) · 🧪 GoodWe EMS · 🧪 Growatt MIN/MOD TL-XH · 🧪 Growatt (cloud) · 🧪 Sofar · 🧪 Sigenergy · 🧪 Tesla Powerwall · 🧪 Enphase IQ Battery · 🧪 Megarevo · 🧪 Huawei · 🧪 Sungrow · 🧪 SolarEdge · 🧪 Fox ESS · 🧪 GivEnergy · 🧪 Solis · 🧪 myenergi libbi · 🧪 Marstek Venus · 🧪 Luxpower · 🧪 E3DC · 🧪 GivEnergy (GivTCP) · 🧪 Anker SOLIX (også Ankers egen integration) · 🧪 Kostal Plenticore · 🧪 SolaX Gen2/Gen3 · 🧪 Growatt (SolaX Modbus) · 🧪 Off-grid via ESPHome (Growatt SPF, SRNE, Voltronic/MPP) · 🧪 Luxpower/EG4 (MonitorMySolar) · 🧪 Zendure SolarFlow/Hyper · 🧪 EcoFlow PowerOcean (lokal Modbus) · 🧪 Marstek Venus (lokal API) · 🧪 Voltronic/Axpert (MQTT, vælges selv) · alle andre ved at vælge kontrollerne selv |
-| **Elbil-lader** | ✅ KEBA · ✅ Easee · 🧪 Zaptec · 🧪 go-e · 🧪 Wallbox · 🧪 Peblar · 🧪 OCPP · 🧪 Alfen · 🧪 Ohme · 🧪 myenergi zappi · 🧪 Hypervolt · alle med en kontakt og en strømindstilling |
-| **Priser** | ✅ Strømligning · ✅ indbyggede spotpriser · ✅ Octopus · 🧪 Nord Pool · 🧪 Tibber · 🧪 Energi Data Service · 🧪 ENTSO-E · 🧪 Amber · 🧪 EDF Tempo · 🧪 EnergyZero · 🧪 easyEnergy · 🧪 Frank Energie · 🧪 Zonneplan · tarifplaner |
+| **Inverter / batteri** | ✅ Growatt SPH (SPA) · ✅ Victron (ESS) · ✅ Deye (Solarman) · 🧪 Deye / Sunsynk (Sunsynk add-on) · 🧪 Luxpower (LuxPython) · 🧪 Solis (SolaX Modbus, FB00+ og ældre) · 🧪 Victron (Home Assistant's Victron GX) · 🧪 SolaX Gen4+ (remote control) · 🧪 Canadian Solar EP Cube · ✅ GoodWe (ET/EH/BT/BH) · ✅ Alpha ESS · ✅ SolaX (SolaX Modbus) · ✅ Deye (ESPHome) · ✅ EcoFlow PowerStream · ✅ Kostal (Modbus control) · 🧪 GoodWe EMS · 🧪 Growatt MIN/MOD TL-XH · 🧪 Growatt (cloud) · 🧪 Sofar · 🧪 Sigenergy (lokal Modbus eller sigenergy2mqtt) · 🧪 Tesla Powerwall · 🧪 Enphase IQ Battery · 🧪 Megarevo · 🧪 Huawei · 🧪 Sungrow · 🧪 SolarEdge · 🧪 Fox ESS · 🧪 GivEnergy · 🧪 Solis · 🧪 myenergi libbi · 🧪 Marstek Venus · 🧪 Luxpower · 🧪 E3DC · 🧪 GivEnergy (GivTCP) · 🧪 Anker SOLIX (også Ankers egen integration) · 🧪 Kostal Plenticore · 🧪 SolaX Gen2/Gen3 · 🧪 Growatt (SolaX Modbus) · 🧪 Off-grid via ESPHome (Growatt SPF, SRNE, Voltronic/MPP) · 🧪 Luxpower/EG4 (MonitorMySolar) · 🧪 Zendure SolarFlow/Hyper · 🧪 EcoFlow PowerOcean (lokal Modbus) · 🧪 EcoFlow PowerOcean (ef_powerocean_tcpmodbus) · 🧪 EcoFlow STREAM (EcoFlows lokale integration) · 🧪 Marstek Venus (lokal API) · 🧪 Voltronic/Axpert (MQTT, vælges selv) · alle andre ved at vælge kontrollerne selv |
+| **Elbil-lader** | ✅ KEBA · ✅ Easee · 🧪 Zaptec · 🧪 go-e · 🧪 Wallbox · 🧪 Peblar · 🧪 OCPP · 🧪 Alfen · 🧪 Ohme · 🧪 myenergi zappi · 🧪 Hypervolt · 🧪 DEFA Power · 🧪 Evnex · 🧪 Tuya-elbillader · 🧪 Sigenergy AC-lader · alle med en kontakt og en strømindstilling |
+| **Priser** | ✅ Strømligning · ✅ indbyggede spotpriser · ✅ Octopus · 🧪 Nord Pool · 🧪 Tibber · 🧪 Energi Data Service · 🧪 ENTSO-E · 🧪 Amber · 🧪 EDF Tempo · 🧪 EnergyZero · 🧪 easyEnergy · 🧪 Frank Energie · 🧪 Zonneplan · 🧪 Ecosmart og Warden (New Zealand) · tarifplaner |
 
 **SolarEdge (Modbus Multi):** slå *Power Control Options → Storage Control* til i integrationens indstillinger – først da kommer batteristyringen.<br>
+**GoodWe BP (ældre, fx GW5000S-BP):** hold og dække huset virker, men opladning fra nettet gør ikke endnu – GoodWe-biblioteket kan ikke styre det på denne familie. Energipilot planlægger så uden opladning fra nettet.<br>
 **Luxpower/EG4 via MonitorMySolar:** sæt AC-opladningens og den tvungne afladnings vindue 1 til 00:00–23:59 én gang – de kører kun inden for vinduet.<br>
 **Zendure:** vælg din P1-måler i Zendure-integrationen – den styrer kun, når måleren opdaterer.<br>
 **Alpha ESS:** Opret i AlphaESS-appen én kort lade- og én kort afladeperiode (fx 00:00–00:15) på alle ugedage, og slå tidsstyring til. Integrationen kan kun ændre perioder, der allerede findes – Energipilot overtager dem og sætter selv tiderne.
@@ -324,3 +348,4 @@ billede. Det kræver ingen GitHub-konto. Du kan også *Hente diagnosefil* dér o
 - Sprog: dansk, engelsk, tysk, fransk, hollandsk, svensk, norsk og italiensk – følger Home Assistants sprog.
 
 MIT-licens.
+

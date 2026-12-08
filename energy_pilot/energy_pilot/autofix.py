@@ -10,6 +10,8 @@ is read, or make Energy Pilot more careful. Each is shown as one line with an un
 - A chosen battery level, battery power or solar sensor unavailable for half an hour: another that works is used.
 - The meters don't add up (sun + grid = house + battery) for two hours: the one sensor that makes them add up is
   used instead - the house taken from the grid's sensor (Fox ESS), a battery or grid read the wrong way round.
+- Off-grid, a grid sensor that measures something else (the rest of the house on the grid, beside the off-grid
+  system) while sun = house + battery adds up without it: the grid sensor is switched off.
 
 Anything that steers the inverter or the charger is never changed here.
 """
@@ -27,7 +29,7 @@ POWER_ROLES = ("pv_power", "battery_power", "grid_power", "house_power", "ev_pow
 # A meter for one phase only (Deye "Load L1 Power", "phase_a") - never taken for the whole house or grid.
 PHASE_METER = re.compile(r"(^|[\s_.-])(l[123]|phase[\s_-]?[abc123])([\s_-]|$)", re.I)
 STUCK_ROLES = ("grid_power", "house_power")  # these never sit still for hours in a lived-in house
-GONE_ROLES = ("battery_soc", "battery_power", "pv_power")  # may sit still (night, idle) - only "unavailable" counts
+GONE_ROLES = ("battery_soc", "battery_power", "pv_power", "grid_power")  # grid: #111 (a SolaX "…_total" unavailable); may sit still (night, idle) - only "unavailable" counts
 ONE_PHASE = {"GB", "IE", "US", "CA", "AU", "NZ", "JP", "MX", "PH"}  # houses mostly on one phase
 STUCK_S = 6 * 3600
 GONE_S = 30 * 60
@@ -48,7 +50,15 @@ def _expected(key: str, s: dict[str, Any]) -> float:
             "batt": s["pv"] + s["grid"] - s["house"], "pv": s["house"] + s["batt"] - s["grid"]}[key]
 
 
-def judge(samples: list[dict[str, Any]], cands: dict[str, list[str]], signable: set[str]) -> dict[str, Any]:
+def _no_grid(use: list[dict[str, Any]]) -> bool:
+    """Off-grid: the meters add up with the grid left out, also while the grid sensor shows a lot - it measures
+    something else. A generator read on the grid's sensor adds up with it and is never taken for this."""
+    big = [s for s in use if abs(s["grid"]) >= 300]
+    ok = lambda s: abs(s["pv"] - s["batt"] - s["house"]) <= _tol({**s, "grid": 0.0})
+    return len(big) >= 10 and sum(map(ok, big)) / len(big) >= 0.85 and sum(map(ok, use)) / len(use) >= 0.85
+
+
+def judge(samples: list[dict[str, Any]], cands: dict[str, list[str]], signable: set[str], offgrid: bool = False) -> dict[str, Any]:
     """Do the meters add up? {"ok": None} too little seen, {"ok": True}, or {"ok": False, "fix": {...}} with the one
     change that makes them add up: another sensor for a part, or a part read the other way round. Only a change that
     holds in nearly every minute, and also when that part shows a lot - a sensor sitting at 0 fits a quiet grid."""
@@ -58,6 +68,8 @@ def judge(samples: list[dict[str, Any]], cands: dict[str, list[str]], signable: 
     off = sum(abs(s["pv"] + s["grid"] - s["batt"] - s["house"]) > _tol(s) for s in use) / len(use)
     if off < 0.5:
         return {"ok": True, "off": round(off, 2)}
+    if offgrid and _no_grid(use):
+        return {"ok": False, "off": round(off, 2), "fix": {"role": "grid_power", "kind": "none", "entity": "", "share": 1.0}}
     best = None
     for role in BAL_ROLES:
         key = BAL_KEY[role]
@@ -127,7 +139,7 @@ class AutoFix:
             change["role_scale"] = {k: v for k, v in (s.get("role_scale") or {}).items() if k != role}
         elif e["what"] == "price_scale":
             change["price_scale"] = None
-        elif e["what"] in ("renamed", "stuck", "gone", "balance"):
+        elif e["what"] in ("renamed", "stuck", "gone", "balance", "balance_off"):
             role = key.split(":", 1)[1]
             change["roles"] = {**(s.get("roles") or {}), role: e["from"]}
         elif e["what"] == "balance_sign":
@@ -260,13 +272,36 @@ class AutoFix:
             if len(s) < 60 or r in big or scale.get(r) or self._ignored(key) or unit in ("w", "kw", "kwh", "wh"):
                 continue
             moving = [x for x in s if abs(x) >= 0.2]
-            if len(moving) >= 20 and max(abs(x) for x in s) <= 30 and any(abs(x - round(x)) > 0.01 for x in moving):
+            if len(moving) >= 20 and max(abs(x) for x in s) <= 30 and any(abs(x - round(x)) > 0.01 for x in moving) \
+                    and self._kw_fits(r):
                 self._done(key, "kw_scale", 1, 1000, {"role_scale": {**scale, r: 1000},
                                                       "role_scale_for": {**(self.ov.settings.get("role_scale_for") or {}), r: e}})
+
+    def _kw_fits(self, role: str) -> bool:
+        """Read as kW, the sensor makes the meters add up (sun + grid = house + battery) where read as W it doesn't - in
+        most of the minutes something was happening. Without the other meters to check against, nothing is changed
+        (a sensor in watts idling at a few watts looked like kW in two homes, and was undone)."""
+        key = BAL_KEY.get(role)
+        if key is None:
+            return False
+        if role == "battery_power" and len((self.ov.flow() or {}).get("batteries") or []) > 1 if callable(getattr(self.ov, "flow", None)) else False:
+            return False  # the balance holds all the batteries together: it can't tell the main one's unit apart
+        use = [x for x in self.bal if abs(_expected(key, x)) >= 300]
+        if len(use) < 20:
+            return False
+        as_kw = sum(abs(x[key] * 1000 - _expected(key, x)) <= _tol({**x, key: x[key] * 1000}) for x in use)
+        as_w = sum(abs(x[key] - _expected(key, x)) <= _tol(x) for x in use)
+        return as_kw >= 0.8 * len(use) and as_w < 0.5 * len(use)
 
     def price_scale(self) -> None:
         key = "price"
         if self._ignored(key) or self.ov.settings.get("price_scale"):
+            return
+        e = (self.ov.roles() or {}).get("price") if hasattr(self.ov, "roles") else None
+        unit = str(((self.ov.ha.states.get(e or "") or {}).get("attributes") or {}).get("unit_of_measurement") or "").lower()
+        if unit.replace(" ", "") == "c/kwh":
+            # the sensor says so itself (New Zealand's ecosmart: c/kWh) - also on a cheap day, under the limit below
+            self._done(key, "price_scale", 1, 0.01, {"price_scale": 0.01})
             return
         prices = list((getattr(self.ov, "fine_prices", None) or {}).values())
         if len(prices) < 12:
@@ -304,9 +339,13 @@ class AutoFix:
             s = st.get(e) or {}
             try:
                 age = now - datetime.fromisoformat(str(s.get("last_changed"))).timestamp()
+                # Stuck is a sensor that stopped reporting - not one that reports the same number (a meter that says
+                # the same watts every minute is alive; two homes undid a swap made for that).
+                heard = now - max(datetime.fromisoformat(str(s.get(k))).timestamp()
+                                  for k in ("last_changed", "last_updated", "last_reported") if s.get(k))
             except ValueError:
                 continue
-            bad = s.get("state") in ("unavailable", "unknown") and age > GONE_S or age > STUCK_S
+            bad = s.get("state") in ("unavailable", "unknown") and age > GONE_S or (age > STUCK_S and heard > STUCK_S)
             if not bad:
                 continue
             alt = self._alternative(role, e, st, now)
@@ -373,7 +412,8 @@ class AutoFix:
             return
         f = self.ov.flow() or {}
         pv, grid, house, ev = f.get("pv"), f.get("grid"), f.get("house"), f.get("ev") or 0.0
-        if any(b.get("power") is None for b in f.get("batteries") or []):
+        if any(b.get("power") is None for b in f.get("batteries") or []) or \
+                (getattr(self.ov, "_battery_unmeasured", None) and self.ov._battery_unmeasured()):
             return  # a battery whose power isn't read: the meters can't add up, so none of them is judged (one house
             # meter that was right was swapped for "solar to house", 0 W at night, when a second battery's sensor was gone)
         if pv is None or grid is None or house is None or abs(ev) > 300 or f.get("other") is not None:
@@ -385,7 +425,8 @@ class AutoFix:
             return
         self.bal_at = now
         signable = {r for r, pair in (("grid_power", self.ov.grid_pair()), ("battery_power", self.ov.battery_pair())) if pair is None}
-        self.balance_state = res = judge(list(self.bal), cands, signable)
+        offgrid = bool(self.ov.settings.get("offgrid")) and self.ov.grid_pair() is None
+        self.balance_state = res = judge(list(self.bal), cands, signable, offgrid)
         fix = res.get("fix")
         if not fix:
             return
@@ -395,6 +436,9 @@ class AutoFix:
         if fix["kind"] == "sign":
             name, old = ("grid_sign", self.ov.grid_sign()) if role == "grid_power" else ("battery_sign", self.ov.battery_sign())
             self._done(key, "balance_sign", old, -old, {name: -old})
+        elif fix["kind"] == "none":
+            chosen = self.ov.settings.get("roles") or {}
+            self._done(key, "balance_off", roles.get(role), "", {"roles": {**chosen, role: ""}})
         else:
             chosen = self.ov.settings.get("roles") or {}
             self._done(key, "balance", roles.get(role), fix["entity"], {"roles": {**chosen, role: fix["entity"]}})
@@ -407,9 +451,14 @@ class AutoFix:
         from .detect import fits_role
 
         reg = getattr(getattr(self.ov, "controller", None), "_ent_reg", None) or {}
+        # A stand-in from the same integration as the sensor it replaces (its renamed or second entity) - a battery
+        # level from another integration was most often another battery (two homes undid such swaps).
+        own = (reg.get(bad) or {}).get("platform")
         for c in (self.ov.candidates().get(role) or []):
             e = c.get("entity_id")
             if not e or e == bad or not c.get("guess"):
+                continue
+            if own and (reg.get(e) or {}).get("platform") not in (None, own):
                 continue
             attrs = (st.get(e) or {}).get("attributes") or {}
             if not fits_role(role, e, attrs, (reg.get(e) or {}).get("platform")):

@@ -18,12 +18,14 @@ _LOGGER = logging.getLogger(__name__)
 PATTERNS = [
     r"^number\..*(export_limit|export_power_limit|feed_?in_limit|max_feed_?in|grid_export_limit|export_control_user_limit|export_power_rate|active_power_limit|zero_export|export_max)",
     r"^select\..*(export_limiter|active_power_control|export_rule|allow_export|limit_control_mode|export_limit_mode|zero_export)",
-    r"^switch\..*(export_limit|export_power_limit|feed_?in|zero_export|grid_export)",
+    r"^switch\..*(export_limit|export_power_limit|feed_?in|zero_export|grid_export|solar_sell$)",
 ]
 # By brand (the battery's inverter profile): the settings that stop the export, and the value. Growatt needs the
 # limiter on AND the limit at 0 %.
 PRESETS = {
     "growatt": [(r"^select\..*export_limiter$", "Enabled"), (r"^number\..*export_power_rate$", "0")],
+    # Deye through ESPHome: its "Solar sell" switch off - the sun still covers the house and the battery (#109)
+    "deye_esphome": [(r"^switch\..*solar_sell$", "off")],
     "growatt_tlxh": [(r"^select\..*export_limit(er)?(_enabled|_mode)?$", "Enabled"), (r"^number\..*export_(power_rate|limit_power_rate)$", "0")],
 }
 TEST_S = 120  # the test: how long it waits for the export to stop
@@ -34,7 +36,7 @@ def candidates(states: dict[str, Any]) -> list[dict[str, Any]]:
     """The settings in Home Assistant that look like an export limit - for the user to pick from."""
     out = []
     for e, st in states.items():
-        if any(re.search(p, e) for p in PATTERNS) and (st.get("state") not in (None, "unavailable")):
+        if any(re.search(p, e) or re.search(p, re.sub(r"_\d+$", "", e)) for p in PATTERNS) and (st.get("state") not in (None, "unavailable")):
             a = st.get("attributes") or {}
             out.append({"entity_id": e, "name": a.get("friendly_name") or e, "state": st.get("state"), "options": a.get("options"),
                         "unit": a.get("unit_of_measurement"), "min": a.get("min")})
@@ -54,12 +56,13 @@ class Curtail:
         key = self.ctl.profile_key("battery") if self.ctl and hasattr(self.ctl, "profile_key") else None
         found = []
         for pat, val in PRESETS.get(key or "", []):
-            e = next((x for x in sorted(self.ha.states) if re.search(pat, x)), None)
+            # (Home Assistant's "_2" for a re-added integration counts too - #109)
+            e = next((x for x in sorted(self.ha.states) if re.search(pat, x) or re.search(pat, re.sub(r"_\d+$", "", x))), None)
             if e:
                 found.append((e, val))
         if found:
             return {"entity": found[0][0], "value": found[0][1], "extra": [list(x) for x in found[1:]], "from": key}
-        num = next((c for c in candidates(self.ha.states) if c["entity_id"].startswith("number.")), None)
+        num = next((c for c in candidates(self.ha.states) if c["entity_id"].startswith("number.") and "solar_sell" not in c["entity_id"]), None)
         return {"entity": num["entity_id"], "value": "0", "extra": [], "from": None} if num else None
 
     def targets(self) -> list[tuple[str, str]]:
@@ -243,7 +246,9 @@ class Curtail:
             res["result"] = "no_setting"
         elif bad := [e for e, v in self.targets() if not self._fit(e, v)[1]]:
             res["result"], res["unsupported"] = "rejected", bad[0]  # it can't take that value - tested as a refusal
-        elif grid is None or grid > -150:
+        elif grid is None:
+            res["result"] = "no_grid"  # no grid meter reading: selling can't be seen (told apart from "nothing sold")
+        elif grid > -150:
             res["result"] = "no_sun"  # nothing is sold right now - nothing to see
         else:
             self.testing = True

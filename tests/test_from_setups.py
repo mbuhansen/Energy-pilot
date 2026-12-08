@@ -82,3 +82,62 @@ def test_a_garden_sensor_is_no_house_battery():
     states["sensor.battery_power"] = {"state": "300", "attributes": {"device_class": "power", "unit_of_measurement": "W"}}
     states["sensor.battery_level"] = {"state": "55", "attributes": pct}  # Sungrow through Modbus YAML: kept
     assert asyncio.run(detect(HA([], [], states)))["battery_soc"]["entity_id"] == "sensor.battery_level"
+
+
+def test_sigen_without_its_controls_says_which_to_switch_on():
+    reg = [{"entity_id": "sensor.sigen_soc", "platform": "sigen"},
+           {"entity_id": "select.sigen_plant_remote_ems_control_mode", "platform": "sigen", "disabled_by": "integration", "original_name": "Remote EMS control mode"},
+           {"entity_id": "number.sigen_plant_ess_max_discharging_limit", "platform": "sigen", "disabled_by": "integration", "original_name": "ESS max discharging limit"}]
+    e = _engine({"battery_soc": "sensor.sigen_soc"}, reg)
+    e.ov.controller.profile_key = lambda p: None
+    got = [c for c in checks.run(e, [], Battery(), None, 0.0) if c["key"] == "sigen_no_ems"]
+    assert got and "Remote EMS control mode" in got[0]["vals"]["list"]
+    reg[1] = {**reg[1], "disabled_by": None}  # switched on: nothing to say
+    e = _engine({"battery_soc": "sensor.sigen_soc"}, reg)
+    e.ov.controller.profile_key = lambda p: None
+    assert "sigen_no_ems" not in [c["key"] for c in checks.run(e, [], Battery(), None, 0.0)]
+
+
+def test_told_when_the_battery_power_is_the_whole_plant():
+    e = _engine({"battery_power": "sensor.home_plant_active_power"})
+    assert "battery_power_plant" in [c["key"] for c in checks.run(e, [], Battery(), None, 0.0)]
+
+
+def test_an_own_profile_on_a_sofar_g3_is_told_the_built_in_one_fits():
+    """#85 (France): a hand-made profile set only "Passive", with whatever battery powers were left - the built-in
+    Sofar profile sets them too. One line with a button; not once dismissed, not when the built-in one only half fits."""
+    ents = ["select.inverter_storage_control_mode", "number.inverter_passive_minimum_battery_power",
+            "number.inverter_passive_maximum_battery_power", "number.inverter_export_surplus_power"]
+    e = _engine({})
+    e.ov.settings = {"inverter_profile": "custom"}
+    e.ov.controller.entities = {"battery": ents}
+    e.ov.controller.platforms = {"battery": "solarman"}
+    e.ov.controller.model = "G3 Inverter"
+    e.ov.controller.regs = {}
+    got = [c for c in checks.run(e, [], Battery(), None, 0.0) if c["key"] == "custom_fits"]
+    assert got and got[0]["fix"] == {"inverter_profile": "sofar"}
+    e.ov.settings.update(got[0]["dismiss"])
+    assert "custom_fits" not in [c["key"] for c in checks.run(e, [], Battery(), None, 0.0)]
+    e.ov.settings = {"inverter_profile": "custom"}
+    e.ov.controller.entities = {"battery": ents[:1]}  # the powers missing: the own profile may be better
+    assert "custom_fits" not in [c["key"] for c in checks.run(e, [], Battery(), None, 0.0)]
+    e.ov.settings = {"inverter_profile": "sofar"}
+    e.ov.controller.entities = {"battery": ents}
+    assert "custom_fits" not in [c["key"] for c in checks.run(e, [], Battery(), None, 0.0)]
+
+
+def test_a_wrong_built_in_profile_is_told_the_right_one():
+    """#113: "Solis (Solis Modbus)" picked by hand on a Solis through SolaX Modbus - none of its controls are there."""
+    ents = ["button.solax_update_charge_discharge_times", "number.solax_backup_mode_soc",
+            "number.solax_battery_control_override_charge_power", "number.solax_battery_control_override_discharge_power",
+            "select.solax_energy_storage_control_switch", "select.soliscostthishour_solax_battery_control_override"]
+    e = _engine({})
+    e.ov.settings = {"inverter_profile": "solis_modbus"}
+    e.ov.controller.entities = {"battery": ents}
+    e.ov.controller.platforms = {"battery": "solax_modbus"}
+    e.ov.controller.model = None
+    e.ov.controller.regs = {}
+    got = [c for c in checks.run(e, [], Battery(), None, 0.0) if c["key"] == "custom_fits"]
+    assert got and got[0]["fix"] == {"inverter_profile": "solis_solax"}
+    e.ov.settings = {"inverter_profile": "solis_solax"}  # the right one: nothing to say
+    assert "custom_fits" not in [c["key"] for c in checks.run(e, [], Battery(), None, 0.0)]

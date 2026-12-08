@@ -161,6 +161,10 @@ class Telemetry:
                         learned["ac"] = {k: v for k, v in ai.items() if k != "need"}
                         if m:
                             learned["ac"]["raw"] = round(m[1] / m[0], 3)  # what the battery's own numbers say, uncapped
+                if (cy := getattr(eng, "cycles", None)) is not None:  # whole-point round trip and its self-checks (cycles.py)
+                    ce = cy.estimate()
+                    if ce["points"]:
+                        learned["cyc"] = {k: ce.get(k) for k in ("rt", "raw", "points", "days", "spread", "old", "new", "other", "check")}
                 if (lc := eng.batt_learn.capacity()) and s.get("battery_kwh"):  # the battery's health (common.py)
                     learned["cap"], learned["nominal"] = round(float(lc), 1), round(float(s["battery_kwh"]), 1)
                 tf, home = s.get("tariff"), eng.home()
@@ -173,6 +177,17 @@ class Telemetry:
                         learned["cell"] = skynet.cell(*home)
                 if tp := eng.batt_learn.taper():
                     learned["taper"] = [[float(lvl), float(sh)] for lvl, sh in tp]
+                from . import react
+
+                if rc := react.mine(ls):  # how long the inverter and the charger take to react (react.py)
+                    learned["react"] = rc
+                # the car's battery size as learned here, with its make and model (never its name) - one car only
+                from . import carlist
+
+                if c and carlist.car_in(s, "car") is None and hasattr(eng, "car_size") and (cm := c.car_model()):
+                    kwh, src = eng.car_size.kwh(s)
+                    if src == "learned":
+                        learned["car"] = {"model": cm, "kwh": round(float(kwh), 1)}
                 t = ls.get("tune") or {}
                 if eng.learning.tuned() and int(t.get("days") or 0) >= 5 and isinstance(t.get("f"), (int, float)):
                     learned["tune"] = {"f": round(float(t["f"]), 2), "m": round(float(t.get("m") or 0), 2)}  # tested on its own days
@@ -183,11 +198,20 @@ class Telemetry:
 
     def test_result(self, results: list[dict[str, Any]]) -> None:
         c = getattr(self.ov, "controller", None)
-        keep = ("part", "step", "result", "why", "option_from", "option_to", "offline")
+        keep = ("part", "step", "result", "why", "option_from", "option_to", "offline", "secs", "sent", "ncalls", "nmiss")
         self.event("test", {"profile": c.profile_key("battery") if c else None, "model": getattr(c, "model", None) if c else None,
                             "version": os.environ.get("BUILD_VERSION", "dev"),
-                            "charger": c.platforms.get("car") if c else None,
+                            "charger": (c.platforms.get("car") or self._switch_kind()) if c else None,
                             "results": [{k: r.get(k) for k in keep if r.get(k) is not None} for r in results]})
+
+    def _switch_kind(self) -> str | None:
+        """A charger run by a plain switch (no charger integration): "switch:<its integration>" - so the shared car
+        tests aren't all "null" (27 of 30 were)."""
+        e = (self.ov.settings or {}).get("ev_switch")
+        if not e:
+            return None
+        reg = getattr(getattr(self.ov, "controller", None), "_ent_reg", None) or {}
+        return f"switch:{(reg.get(e) or {}).get('platform') or '?'}"[:60]
 
     def mended(self, key: str, what: str) -> None:
         self.event("autofix", {"key": f"{what}:{key.split(':', 1)[-1]}" if ":" in key else what})
@@ -202,6 +226,8 @@ class Telemetry:
         frames = [fr for fr in traceback.extract_tb(record.exc_info[2]) if "energy_pilot" in fr.filename]
         where = f"{os.path.basename(frames[-1].filename)}:{frames[-1].lineno} {frames[-1].name}" if frames else "?"
         text = f"{type(exc).__name__} at {where} ({record.name})"
+        if getattr(exc, "kind", None) and getattr(exc, "code", None):
+            text += f" [{exc.kind} {exc.code}]"  # Home Assistant's refusal: the command and its error code
         h = hashlib.sha1(text.encode()).hexdigest()[:16]
         today = date.today().isoformat()
         if self._errors_sent.get(h) == today:
@@ -493,7 +519,8 @@ class Telemetry:
         rows = []
         for r in last["hours"][:25]:
             pair = lambda k: (list(r.get(k) or [None, None]) + [None, None])[:2]  # noqa: E731
-            rows.append({"h": r.get("h"), "house": pair("house"), "sun": pair("sun"), "soc": pair("soc"), "price": r.get("price")})
+            rows.append({"h": r.get("h"), "house": pair("house"), "sun": pair("sun"), "soc": pair("soc"), "price": r.get("price"),
+                         "hl": r.get("hl")})  # the own forecast without the shared model (training/train.py)
         return {"day": last["day"], "hours": rows}
 
     async def send_hours(self) -> None:
@@ -557,7 +584,7 @@ class Telemetry:
         common = d.get("common") if isinstance(d.get("common"), dict) else {}
         # ("tune" was left out here, so the shared tuning never reached common.tune_start)
         self.ov.save({"community": {"fixes": (d.get("fixes") or [])[:500], "tested": d.get("tested") or {},
-                                    "common": {k: v for k, v in common.items() if k in ("sun", "eff", "taper", "peers", "health", "tariff", "sensors", "tune", "house_model") and isinstance(v, dict)},
+                                    "common": {k: v for k, v in common.items() if k in ("sun", "eff", "taper", "peers", "health", "tariff", "sensors", "tune", "house_model", "react", "cars") and isinstance(v, dict)},
                                     "t": time.time()}})
         # The shared house model (sharedmodel.py): fetched once per version, dropped when the worker names none
         try:

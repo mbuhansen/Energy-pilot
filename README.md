@@ -2,6 +2,8 @@
 
 # ⚡ Energy Pilot
 
+<a href="https://ko-fi.com/clahen86"><img src="https://storage.ko-fi.com/cdn/kofi3.png?v=6" height="64" alt="Buy me a coffee at ko-fi.com"></a>
+
 **Your home battery, solar panels and electric car – planned for the lowest price.**<br>
 One app for Home Assistant that finds what you have, learns your home and gets better every night.
 
@@ -17,9 +19,9 @@ One app for Home Assistant that finds what you have, learns your home and gets b
 </div>
 
 > [!TIP]
-> **🧪 Beta testers wanted.** Any setup counts – just a charger, just solar, or battery + solar + car. I especially need
-> people with other inverters and chargers than mine. [Open an issue](https://github.com/Clahen86/Energy-pilot/issues)
-> and tell me what you have.
+> **🧪 Help test your inverter.** Energy Pilot runs homes every day. Many inverters and chargers marked 🧪 below are
+> built from their integration's own code but not yet tried on real hardware. Have one? Run the self-test and
+> [open an issue](https://github.com/Clahen86/Energy-pilot/issues) – one tap in the app shares what's needed.
 
 ## Why Energy Pilot
 
@@ -69,11 +71,13 @@ Auto update is your choice – it only suggests it.
 - Charges when power is cheap or the sun gives too much, and covers the house when power is dear.
 - **Sells from the battery when it pays** (optional) – after losses, wear and your export limit. It can skip the cheap hours.
 - **Battery targets** – "at least 80 % at 7:00", every day.
-- **Counts the wear** – finds the battery type (LFP, NMC, sodium, lead) and never cycles it for a few cents. You choose how
+- **Counts the wear** – finds the battery type (LFP, NMC, sodium, lead) and never cycles it for a few cents. Buying
+  power for the battery has to save about 7 % after the loss. You choose how
   careful: *Spare the battery*, *In between* or *Most saved*.
 - **Says why** – "For tomorrow 17–21 at up to 3.30 · now 2.15" when it holds the battery (with the efficiency it counts
   with), and "Storing the sun: worth up to 0.27 today 16–19 · selling now 0.19" when it keeps the sun instead of selling it.
-- **Learns the battery** – its real usable capacity, efficiency and how it slows down near full.
+- **Learns the battery** – its real usable capacity, how it slows down near full, and its efficiency, measured on whole
+  charges and discharges and only used when it passes its own checks.
 - **Plans for an unsure sun** – when the forecast's poor day is far below what it expects (Solcast), it counts on a
   little less sun, so a cloudier day doesn't leave the battery short.
 - **Charges gently** – when hours cost about the same, it spreads the charge at a calm power instead of full power in one.
@@ -83,7 +87,7 @@ Auto update is your choice – it only suggests it.
 - **Keeps room for the sun** – it finds a limit on selling by itself and doesn't fill the battery with bought power
   before a sunny day the sun would otherwise be lost on.
 - **Your own hours** – tap an hour in the plan and choose *Charge here*, *Sell here* or *Keep the power*. The plan
-  plans the rest around it; *Automatic* gives the hour back.
+  plans the rest around it; *Automatic* gives the hour back. With half-hourly prices you can pick the whole hour or just one half.
 - **Octopus Power Down sessions** (UK) are joined by themselves, and the battery keeps power for them. **Free power
   sessions** (Power Up) are planned as free, so the battery and the car fill up then.
 - **Axle Energy grid events** (UK) are found through Home Assistant's Axle integration: the battery is full before an
@@ -190,9 +194,21 @@ Two ways of forecasting side by side, and the better one decides:
 - A sidebar panel in 8 languages, in light and dark – with the real weather, seasons and holidays on the energy picture.
 - **A calm front page**: the energy flow, what the battery does now and what comes next, the savings and the car – the
   rest one tap away under *Show more*.
+- **My electricity bill** – paid so far this month and the whole month expected: the power with the supplier's part,
+  and the subscriptions (supplier, grid company, Energinet), with the savings folded in below. In Denmark the grid
+  company is found by itself from your price, matched against every grid company's tariff in Energinet's open price
+  list – no address, no settings.
+- **A picture to share** – one tap makes a tall card with the month's saving, the saving day by day and what Energy
+  Pilot has learned about your home (only what it really knows). No names, no address.
+
+<p align="center"><img src="docs/bill_en.png" width="380" alt="My electricity bill"> <img src="docs/share_en.png" width="300" alt="The picture to share"></p>
+
 - **What it did today** – a thin strip under the plan shows hour by hour what the battery did, with a mark where it
   didn't follow.
 - **Dashboard cards** for the energy flow, battery, car and plan.
+- **On your phone** – links that open Energy Pilot straight from the phone's home screen, like an app, without the Home
+  Assistant login. Give each link a name ("My iPhone"), let it only view or also change things, and delete any link on
+  its own. Works away from home through Nabu Casa or your own remote access (needs the companion integration).
 - **Quarter-hour prices** – planned and drawn in 15 or 30 minute slots when your price comes like that, not as the hour's average.
 - **Sensors** for your own automations: the decision now, next battery charge, next car charge, next sale, **cheapest
   hour** (start the dishwasher then), what the battery saved and what the power in it cost, **price level** (cheap /
@@ -220,7 +236,7 @@ Two ways of forecasting side by side, and the better one decides:
 - **Other generation** – a small wind turbine or hydro: counted in the energy balance, the car's surplus and the
   savings, but kept out of the solar forecast.
 - **Several home batteries** – a SolarEdge and a Victron, say: planned as one, each controlled through its own inverter
-  and put in control on its own.
+  and put in control on its own. One never charges from the other.
 - **Several chargers** – each car has its own *charge now*, *ready at* and *at most*, and all stay under the main fuse.
 
   ![Two batteries and two chargers](docs/multi_en.png)
@@ -233,8 +249,16 @@ Two ways of forecasting side by side, and the better one decides:
 
 - **No house sensor needed** – it works the house out from your grid, solar, battery and car meters.
 - **Any solar forecast** – Solcast, Open-Meteo, Forecast.Solar … or its own from the weather and your panels' history.
-- **Odd setups** – several solar arrays are added up, the battery's and grid's sign is found by itself, and a changing
-  feed-in price can come from a sensor or your own tariff plan (with a daily cap).
+- **Odd setups** – several solar arrays are added up, the battery's and grid's sign is found by itself (for each battery
+  when you have several), and a changing feed-in price can come from a sensor, your own tariff plan (with a daily cap)
+  or follow the market price plus your supplier's own extra – or a percentage bonus in the hours you set (the
+  Netherlands from 2027).
+- **Away calendar** – pick any calendar in Home Assistant (Google, CalDAV, local). Its events count as nobody
+  home, so the plan expects low use before you even leave. Optional.
+- **15-minute or hourly billing** – plans in quarters where the market sets them, or in whole hours with *My supplier
+  bills per hour*.
+- **Day and night transfer** (outside Denmark) – your grid company's day and night price on top of spot, with your
+  country's usual night hours filled in (Finland 22–07, Sweden and Norway 22–06).
 - **Power tariffs** (Belgium, Norway, Sweden) – keeps track of the month's peak and shaves it with the battery.
 - **Off-grid** – the generator becomes the "grid": it starts before the battery reaches your reserve, runs in long runs
   and always at the emergency level.
@@ -256,7 +280,7 @@ Marketplace (HACS): [energy-pilot-companion](https://github.com/Clahen86/energy-
 | | |
 |---|---|
 | **Required** | Home Assistant, and a house power sensor (W) – or grid and solar sensors, it works the house out from them |
-| **Prices** | Nothing – spot prices for 26 European countries are built in. Strømligning, Nord Pool, Tibber, Octopus, Amber, EDF Tempo and many more are used if you have them. No spot price (USA, UK …)? Enter your tariff plan or start from a template. |
+| **Prices** | Nothing – spot prices for 26 European countries are built in. Strømligning, Nord Pool, Tibber, Octopus, Amber, Ecosmart, EDF Tempo and many more are used if you have them. No spot price (USA, UK …)? Enter your tariff plan or start from a template. |
 | **Optional** | Solar panels, a home battery, an EV charger – any of them, all of them, or none |
 
 ## Brands
@@ -264,15 +288,16 @@ Marketplace (HACS): [energy-pilot-companion](https://github.com/Clahen86/energy-
 Everything goes through the device's own Home Assistant integration. No profile for yours? Pick its controls yourself –
 or your own scripts – for each step under Settings → House battery → Inverter control → Chosen by you. When it passes the
 self-test, one tap shares it, so the next version finds that inverter by itself for everyone (only the controls – no names).<br>
-✅ runs in real use · 🧪 built from the integration's own code, waiting for a beta tester with the hardware
+✅ runs in real use · 🧪 built from the integration's own code, waiting for someone with the hardware to try it
 
 | | |
 |---|---|
-| **Inverter / battery** | ✅ Growatt SPH (SPA) · ✅ Victron (ESS) · ✅ Deye (Solarman) · 🧪 Deye / Sunsynk (Sunsynk add-on) · 🧪 Luxpower (LuxPython) · 🧪 Solis FB00+ (SolaX Modbus) · 🧪 Victron (Home Assistant's Victron GX) · 🧪 SolaX Gen4+ (remote control) · 🧪 Canadian Solar EP Cube · ✅ GoodWe (ET/EH/BT/BH) · ✅ Alpha ESS · ✅ SolaX (SolaX Modbus) · ✅ Deye (ESPHome) · ✅ EcoFlow PowerStream · ✅ Kostal (Modbus control) · 🧪 GoodWe EMS · 🧪 Growatt MIN/MOD TL-XH · 🧪 Growatt (cloud) · 🧪 Sofar (Solarman or SolaX Modbus) · 🧪 Sigenergy · 🧪 Tesla Powerwall · 🧪 Enphase IQ Battery · 🧪 Megarevo · 🧪 Huawei SUN2000/LUNA2000 · 🧪 Sungrow · 🧪 SolarEdge · 🧪 Fox ESS · 🧪 GivEnergy · 🧪 Solis · 🧪 myenergi libbi · 🧪 Marstek Venus · 🧪 Luxpower · 🧪 E3DC · 🧪 GivEnergy (GivTCP) · 🧪 Anker SOLIX (also Anker's own integration) · 🧪 Kostal Plenticore · 🧪 SolaX Gen2/Gen3 · 🧪 Growatt (SolaX Modbus) · 🧪 Off-grid via ESPHome (Growatt SPF, SRNE, Voltronic/MPP) · 🧪 Luxpower/EG4 (MonitorMySolar) · 🧪 Zendure SolarFlow/Hyper · 🧪 EcoFlow PowerOcean (local Modbus) · 🧪 Marstek Venus (local API) · 🧪 Voltronic/Axpert (MQTT, chosen by hand) · any other with a guide: search its controls and pick an option with one tap |
-| **EV charger** | ✅ KEBA · ✅ Easee · 🧪 Zaptec · 🧪 go-e · 🧪 Wallbox · 🧪 Peblar · 🧪 OCPP · 🧪 Alfen · 🧪 Ohme · 🧪 myenergi zappi · 🧪 Hypervolt · 🧪 evcc · any with a switch and a current setting |
-| **Prices** | ✅ Strømligning · ✅ built-in spot prices · ✅ Octopus Energy (Intelligent Go, Agile Outgoing) · 🧪 Octopus Agile import · 🧪 Nord Pool · 🧪 Tibber · 🧪 Energi Data Service · 🧪 ENTSO-E · 🧪 Amber · 🧪 EDF Tempo · 🧪 EnergyZero · 🧪 easyEnergy · 🧪 Frank Energie · 🧪 Zonneplan · tariff plans |
+| **Inverter / battery** | ✅ Growatt SPH (SPA) · ✅ Victron (ESS) · ✅ Deye (Solarman) · 🧪 Deye / Sunsynk (Sunsynk add-on) · 🧪 Luxpower (LuxPython) · 🧪 Solis (SolaX Modbus, FB00+ and older) · 🧪 Victron (Home Assistant's Victron GX) · 🧪 SolaX Gen4+ (remote control) · 🧪 Canadian Solar EP Cube · ✅ GoodWe (ET/EH/BT/BH) · ✅ Alpha ESS · ✅ SolaX (SolaX Modbus) · ✅ Deye (ESPHome) · ✅ EcoFlow PowerStream · ✅ Kostal (Modbus control) · 🧪 GoodWe EMS · 🧪 Growatt MIN/MOD TL-XH · 🧪 Growatt (cloud) · 🧪 Sofar (Solarman or SolaX Modbus) · 🧪 Sigenergy (local Modbus or sigenergy2mqtt) · 🧪 Tesla Powerwall · 🧪 Enphase IQ Battery · 🧪 Megarevo · 🧪 Huawei SUN2000/LUNA2000 · 🧪 Sungrow · 🧪 SolarEdge · 🧪 Fox ESS · 🧪 GivEnergy · 🧪 Solis · 🧪 myenergi libbi · 🧪 Marstek Venus · 🧪 Luxpower · 🧪 E3DC · 🧪 GivEnergy (GivTCP) · 🧪 Anker SOLIX (also Anker's own integration) · 🧪 Kostal Plenticore · 🧪 SolaX Gen2/Gen3 · 🧪 Growatt (SolaX Modbus) · 🧪 Solinteg (SolaX Modbus) · 🧪 Off-grid via ESPHome (Growatt SPF, SRNE, Voltronic/MPP) · 🧪 Luxpower/EG4 (MonitorMySolar) · 🧪 Zendure SolarFlow/Hyper · 🧪 EcoFlow PowerOcean (local Modbus) · 🧪 EcoFlow PowerOcean (ef_powerocean_tcpmodbus) · 🧪 EcoFlow STREAM (EcoFlow's local integration) · 🧪 Marstek Venus (local API) · 🧪 Voltronic/Axpert (MQTT, chosen by hand) · any other with a guide: search its controls and pick an option with one tap |
+| **EV charger** | ✅ KEBA · ✅ Easee · 🧪 Zaptec · 🧪 go-e · 🧪 Wallbox · 🧪 Peblar · 🧪 OCPP · 🧪 Alfen · 🧪 Ohme · 🧪 myenergi zappi · 🧪 Hypervolt · 🧪 evcc · 🧪 DEFA Power · 🧪 Evnex · 🧪 Tuya EV charger · 🧪 Sigenergy AC charger · any with a switch and a current setting |
+| **Prices** | ✅ Strømligning · ✅ built-in spot prices · ✅ Octopus Energy (Intelligent Go, Agile Outgoing) · 🧪 Octopus Agile import · 🧪 Nord Pool · 🧪 Tibber · 🧪 Energi Data Service · 🧪 ENTSO-E · 🧪 Amber · 🧪 EDF Tempo · 🧪 EnergyZero · 🧪 easyEnergy · 🧪 Frank Energie · 🧪 Zonneplan · 🧪 Ecosmart and Warden (New Zealand) · tariff plans |
 
 **SolarEdge (Modbus Multi):** turn on *Power Control Options → Storage Control* in the integration's options – its battery controls only show then.<br>
+**GoodWe BP (older, e.g. GW5000S-BP):** holding and covering the house work, but charging from the grid doesn't yet – the GoodWe library can't set it on this family. Energy Pilot then plans without grid charging.<br>
 **Luxpower/EG4 through MonitorMySolar:** set AC charge and forced discharge window 1 to 00:00–23:59 once – they only run inside their windows.<br>
 **Zendure:** set your P1 meter in the Zendure integration – it only steers when the meter updates.<br>
 **Alpha ESS:** in the AlphaESS app, add one short charge and one short discharge period (e.g. 00:00–00:15) on all weekdays and turn on time-based control. Its integration can only change periods that already exist – Energy Pilot then takes them over and sets the times itself.
@@ -332,3 +357,4 @@ like. No GitHub account needed. You can also *Download diagnostics* there and at
   Corrections from native speakers are very welcome.
 
 MIT licence.
+

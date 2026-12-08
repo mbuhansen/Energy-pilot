@@ -11,6 +11,8 @@ import time
 from datetime import datetime
 from typing import Any
 
+from . import adapters
+
 
 class GridPeak:
     """The most the house has really bought from the grid (kW, two-minute average) - kept for 30 days."""
@@ -113,9 +115,13 @@ def run(engine: Any, hours: list, b: Any, plan: Any, end_value: float) -> list[d
             out.append({"key": "fuse_blocks", "level": "warn", "vals": {"limit": b.import_limit_kw, "x": lost},
                         "fix": {"import_limit_kw": None}, "goto": "grid"})
     peak = engine.grid_peak.kw() if getattr(engine, "grid_peak", None) else None
-    if b.import_limit_kw is not None and peak and peak > b.import_limit_kw * 1.05 and not any(c["key"] == "fuse_blocks" for c in out):
+    # "Not now": a peak the user knows about (another system charged at full power while Energy Pilot watched, #92)
+    # is put aside - a higher one brings the note back.
+    seen = float(st.get("fuse_peak_ok") or 0)
+    if (b.import_limit_kw is not None and peak and peak > b.import_limit_kw * 1.05 and peak > seen + 0.1
+            and not any(c["key"] == "fuse_blocks" for c in out)):
         out.append({"key": "fuse_low", "level": "warn", "vals": {"limit": b.import_limit_kw, "peak": round(peak, 1)},
-                    "fix": {"import_limit_kw": None}, "goto": "grid"})
+                    "fix": {"import_limit_kw": None}, "dismiss": {"fuse_peak_ok": round(peak, 2)}, "goto": "grid"})
     # The limit is still the 10 kW new installs start with: the usual main fuse in the country is a better guess.
     st0 = engine.ov.settings
     country = str(((getattr(engine, "ha", None) and engine.ha.config) or {}).get("country") or "").upper()
@@ -151,6 +157,10 @@ def run(engine: Any, hours: list, b: Any, plan: Any, end_value: float) -> list[d
     states = getattr(getattr(engine.ov, "ha", None), "states", None) or {}
     def name(e: str) -> str:
         return ((states.get(e) or {}).get("attributes") or {}).get("friendly_name") or e
+    # 3c2. A sensor picked by hand that can't be that part (a power in W as the feed-in price, the battery's health as
+    #      its level, a myenergi "lock when plugged in" as the plug) - passed over, and the user is told which.
+    for role, e in (engine.ov.unfit_picks() if hasattr(engine.ov, "unfit_picks") else []):
+        out.append({"key": "role_unfit", "level": "warn", "vals": {"e": name(e), "role": role}, "goto": "roles"})
     if (ee := engine.ov.role("ev_power")) and NOT_EV_POWER.search(f"{ee} {name(ee)}"):
         out.append({"key": "ev_power_other", "level": "warn", "vals": {"e": name(ee)}, "goto": "roles"})
     reg = {r.get("entity_id"): r for r in getattr(getattr(engine.ov, "controller", None), "registry", None) or []}
@@ -167,6 +177,20 @@ def run(engine: Any, hours: list, b: Any, plan: Any, end_value: float) -> list[d
         alt, why = BATTERY_READ_ONLY[plat]
         key = "battery_" + why + ("_alt" if alt else "")
         out.append({"key": key, "level": "info", "vals": {"i": plat, **({"alt": alt} if alt else {})}, "goto": "battery"})
+    # 3f. Sigenergy without its controls (#107): the plant's Remote EMS and ESS limits are switched off (disabled) in
+    #     Home Assistant, so nothing can be controlled - which ones to switch on, by name.
+    ctl = getattr(engine.ov, "controller", None)
+    if plat == "sigen" and not (ctl and ctl.profile_key("battery")) and not engine.ov.settings.get("custom_profile"):
+        want = re.compile(r"remote_ems|ess_max_(dis)?charging_limit")
+        ems = [(e, r) for e, r in reg.items() if (r or {}).get("platform") == "sigen" and e.split(".")[0] in ("number", "select", "switch")
+               and want.search(f"{e} {r.get('translation_key') or ''}")]
+        if not [e for e, r in ems if not r.get("disabled_by")]:
+            off = [r.get("name") or r.get("original_name") or e for e, r in ems if r.get("disabled_by")]
+            out.append({"key": "sigen_no_ems", "level": "warn", "vals": {"list": ", ".join(off[:4]) or "Remote EMS"}, "goto": "battery"})
+    # 3g. The battery's power is the whole plant's (Sigenergy's "plant active power": sun, battery and grid together) -
+    #     the plan would count the sun as the battery. Told, never changed.
+    if (bp := engine.ov.role("battery_power")) and re.search(r"plant_active_power", f"{bp} {(reg.get(bp) or {}).get('translation_key') or ''}"):
+        out.append({"key": "battery_power_plant", "level": "warn", "vals": {"e": name(bp)}, "goto": "roles"})
 
     # 3c. Victron's persistent ESS limit "Max inverter power" (/Settings/CGwacs/MaxDischargePower) at 0: the battery can't
     #     discharge whatever Energy Pilot allows through the Hub4 override. Told, never changed.
@@ -196,13 +220,20 @@ def run(engine: Any, hours: list, b: Any, plan: Any, end_value: float) -> list[d
         if kwh >= 1:
             out.append({"key": "sell_sun", "level": "info", "vals": {"kwh": round(kwh, 1)}, "fix": {"sell_sun": True}, "goto": "battery"})
 
+    # Selling, but no feed-in price at all (0 all day) while the market prices are here: many dynamic deals (the
+    # Netherlands …) pay just that - one tap follows it (#96).
+    suggest = bool(st.get("sell") and not st.get("sell_price") and not st.get("sell_market") and not engine.ov.role("sell_price")
+                   and hasattr(engine, "market_spot") and engine.market_spot())
+    if suggest:
+        out.append({"key": "sell_market_suggest", "level": "info", "vals": {}, "fix": {"sell_market": True}, "goto": "prio"})
+
     # 4. Selling from the battery.
     if st.get("battery_export"):
         if not b.export:
             out.append({"key": "export_blocked", "level": "info", "vals": {}, "goto": "battery"})
         elif not st.get("sell") and not engine.ov.role("sell_price"):
             out.append({"key": "export_no_price", "level": "warn", "vals": {}, "fix": {"sell": True}, "goto": "prio"})
-        elif plan is not None and hours and not any(s.action == "export" for s in plan.steps):
+        elif plan is not None and hours and not suggest and not any(s.action == "export" for s in plan.steps):
             best = max(h.sell for h in hours)
             # What the power in the battery saves: the cheapest hour the plan lets the battery cover the house in.
             price = {h.start: h.price for h in hours}
@@ -210,7 +241,10 @@ def run(engine: Any, hours: list, b: Any, plan: Any, end_value: float) -> list[d
             buys = sorted(h.price for h in hours)
             worth = min(used) if used else buys[len(buys) // 2]  # kept for later: about a usual hour's price
             if best < worth:  # otherwise something else holds it back - nothing plain to say
-                out.append({"key": "export_no_gain", "level": "info", "vals": {"sell": round(best, 2), "worth": round(worth, 2)}})
+                # no feed-in price typed in and no sensor (0 all day): a tap goes to the field (#96)
+                empty = best <= 0 and not st.get("sell_price") and not engine.ov.role("sell_price")
+                out.append({"key": "export_no_gain", "level": "info", "vals": {"sell": round(best, 2), "worth": round(worth, 2)},
+                            **({"goto": "prio"} if empty else {})})
 
     # 5. Another battery in Home Assistant that isn't set up.
     main = engine.ov.role("battery_soc")
@@ -249,9 +283,15 @@ def run(engine: Any, hours: list, b: Any, plan: Any, end_value: float) -> list[d
         import uuid
 
         new = {"id": uuid.uuid4().hex[:8], "mode": "sun_cheap"} | {k: v for k, v in cand.items() if k not in ("device", "remote") and v}
-        out.append({"key": "heater_found" if cand.get("kind") == "heater" else "thing_found", "level": "info", "vals": {"name": cand["name"]},
+        if cand.get("kind") == "heatpump":
+            new.pop("mode", None)
+            new["confirmed"] = cand.get("lever") == "dhw"  # a relay: the owner says which contact it is, on its card
+        key = {"heater": "heater_found", "heatpump": "heatpump_found" if cand.get("lever") == "sg" else "heatpump_dhw_found"}.get(cand.get("kind"), "thing_found")
+        out.append({"key": key, "level": "info", "vals": {"name": cand["name"]},
                     "fix": {"things": list(st.get("things") or []) + [new]},
                     "dismiss": {"things_dismissed": list(st.get("things_dismissed") or []) + [cand["device"]]}, "goto": "things"})
+
+    out += heatpump_checks(engine, st)
 
     # 7. Things it can't see.
     if f.get("soc") is None and not st.get("offgrid"):
@@ -261,6 +301,7 @@ def run(engine: Any, hours: list, b: Any, plan: Any, end_value: float) -> list[d
     out += house_history(engine, st)
     out += read_only(engine, st)
     out += solaredge_storage(engine, st)
+    out += custom_fits(engine, st)
     out += alpha_period(engine)
     out += inverter_floor(engine, b)
     out += peak_shaving(engine, b)
@@ -365,6 +406,68 @@ def solaredge_storage(engine: Any, st: dict[str, Any]) -> list[dict[str, Any]]:
              "dismiss": {"readonly_dismissed": list(st.get("readonly_dismissed") or []) + ["solaredge_storage"]}}]
 
 
+def heatpump_checks(engine: Any, st: dict[str, Any]) -> list[dict[str, Any]]:
+    """A heat pump that needs the owner: its contact turned the pump down instead of up (the pause contact, probably),
+    a contact that can't switch itself off, or a pause that the measurements now say would pay (asked, never by itself)."""
+    things = getattr(engine, "things", None)
+    if things is None:
+        return []
+    out = []
+    now = datetime.now().astimezone()
+    lst = list(st.get("things") or [])
+    for i, t in enumerate(lst):
+        if not isinstance(t, dict) or t.get("kind") != "heatpump" or not t.get("switch"):
+            continue
+        v = things.hp.view(t, things.st(t["id"]), now, getattr(things, "registry", None) or [])
+        name = t.get("name") or t["switch"]
+        if v.get("blocked") in ("reverse", "forced"):
+            out.append({"key": "heatpump_reverse", "level": "warn", "vals": {"name": name}, "goto": "things"})
+        elif t.get("live") and t.get("confirmed") and not v.get("timer"):
+            fixed = [dict(x) for x in lst]
+            fixed[i]["auto_off_ok"] = True
+            out.append({"key": "heatpump_timer", "level": "warn", "vals": {"name": name}, "fix": {"things": fixed}, "goto": "things"})
+        if v.get("lock_offer") and not t.get("lockout") and t["id"] not in (st.get("readonly_dismissed") or []):
+            fixed = [dict(x) for x in lst]
+            fixed[i]["lockout"] = True
+            out.append({"key": "heatpump_lock", "level": "info", "vals": {"name": name}, "fix": {"things": fixed}, "goto": "things",
+                        "dismiss": {"readonly_dismissed": list(st.get("readonly_dismissed") or []) + [t["id"]]}})
+    return out
+
+
+def custom_fits(engine: Any, st: dict[str, Any]) -> list[dict[str, Any]]:
+    """An own profile ("custom") on an inverter a built-in profile controls in full: one line that says so, with a
+    button that takes it. The built-in one sets the powers too (a hand-made "Passive" alone keeps whatever powers were
+    left), and is tested in other homes. Not again once dismissed for that profile."""
+    ctl = getattr(engine.ov, "controller", None)
+    chosen = st.get("inverter_profile")
+    if ctl is None or not chosen:
+        return []
+    try:
+        ents = list((ctl.entities or {}).get("battery") or [])
+        regs = getattr(ctl, "regs", None) or {}
+        guess = adapters.guess_profile(ents, {(ctl.platforms or {}).get("battery") or ""}, getattr(ctl, "model", None), set(regs))
+    except (AttributeError, TypeError):
+        return []
+    if chosen != "custom":
+        # A built-in profile none of whose controls are here (the wrong one picked by hand, #113): the one that fits
+        mine = adapters.PROFILES.get(chosen)
+        if not mine or guess == chosen:
+            return []
+        own = [pat for i in ("normal", "hold", "charge") for pat, k, _v in mine.get(i, []) if k != "service"]
+        if not own or any(adapters.hit(pat, e) for pat in own for e in ents):
+            return []
+    p = adapters.PROFILES.get(guess or "")
+    tag = f"fits:{guess}"
+    if not p or tag in (st.get("readonly_dismissed") or []):
+        return []
+    steps = {i: p[i] for i in ("normal", "hold", "charge") if i in p}
+    if adapters.missing(adapters.check(steps, ents, p.get("optional"), regs=regs.get(guess))):
+        return []  # only half of it is there: the own profile may be the better one
+    return [{"key": "custom_fits", "level": "info", "vals": {"name": p.get("name") or guess},
+             "fix": {"inverter_profile": guess}, "goto": "battery",
+             "dismiss": {"readonly_dismissed": list(st.get("readonly_dismissed") or []) + [tag]}}]
+
+
 # AlphaESS' integration only changes a period that exists, on the weekdays it already runs: one made in its app fixes it.
 ALPHA_PERIOD = re.compile(r"no existing period|create it in the alpha|does not run today|in the alphaess app", re.I)
 
@@ -397,9 +500,10 @@ def house_history(engine: Any, st: dict[str, Any]) -> list[dict[str, Any]]:
 # The inverter's own lowest battery level: below it the inverter won't discharge, whatever is asked (Deye's
 # "Battery Low SOC" and "Shutdown SOC", Solis' over-discharge SOC, SolaX' "Selfuse Discharge Min SOC", Kostal's
 # "Battery minimum SoC limit" ...).
-FLOOR = re.compile(r"(low|minimum|shut_?down|cut_?off|over_?discharge|discharge_?min|min_?discharge|end_?of_?discharge)[a-z_]*soc|soc[a-z_]*(low|min|cut_?off|shut_?down)$", re.I)
+FLOOR = re.compile(r"(^|_)min_soc|(low|minimum|shut_?down|cut_?off|over_?discharge|discharge_?min|min_?discharge|end_?of_?discharge)[a-z_]*soc|soc[a-z_]*(low|min|cut_?off|shut_?down)$", re.I)
 RESTART = re.compile(r"restart[a-z_]*soc|soc[a-z_]*restart", re.I)
-NOT_FLOOR = re.compile(r"program_|time_point|energ(i|y)_?pilot|charg(e|ing)_(soc|start)|max", re.I)
+# "charge_cutoff_soc" is where charging stops (Solinteg, #92) - the top, not the floor; "discharge_cutoff" still is one.
+NOT_FLOOR = re.compile(r"program_|time_point|energ(i|y)_?pilot|charg(e|ing)_(soc|start)|(?<!dis)charg(e|ing)_cut_?off|max", re.I)
 
 
 def inverter_floors(states: dict[str, Any], entities: list[str], restart: bool = False) -> list[tuple[str, float]]:

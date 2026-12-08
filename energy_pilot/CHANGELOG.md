@@ -1,6 +1,261 @@
 # Changelog – Energy Pilot
 
+[![Buy me a coffee at ko-fi.com](https://storage.ko-fi.com/cdn/kofi3.png?v=6)](https://ko-fi.com/clahen86)
+
+Like it? A coffee helps me keep making it – thank you! ☕
+
 Newest first. Each version lists what changed since the one before.
+
+## 1.2.1 – 2026-12-08
+
+- The selling test no longer fails when the battery discharges but the house uses it all (the grid at about zero, no sun) - also when the inverter shows the battery's power with the wrong sign while forced to discharge (Solis)
+
+## 1.2.0 – 2026-12-07
+
+- Away calendar: pick any calendar in Home Assistant (Google, CalDAV, local …) and every event in it counts as nobody home - the plan expects only the house's standby use for that time, known before you leave. No calendar or no events: the learned use, as before
+
+## 1.1.9 – 2026-12-07
+
+- The battery test charges at 1 kW (or less, if the battery can't take that) instead of the plan's own rate, which could be as low as 250 W and too small to see
+
+## 1.1.8 – 2026-12-07
+
+- myenergi: the zappi's "Lock when plugged in" setting is no longer taken for the plug, nor a grid CT or an Eddi's load for the car's power
+- A sensor picked by hand that can't be that part (a power in W as the feed-in price, a session's kWh as the car's power, the battery's health as its level, Sonnen's consumption as battery power) is passed over, and Energy Pilot says which one to change
+- Octopus Energy (and Octopus Germany): the import rate is found by itself, with the coming rates from its events
+- New chargers: Sigenergy's AC charger, DEFA Power, Evnex and the Tuya EV charger integration
+- MG: the "0A (Ignore)" current option is no longer taken as a charging current
+- The "stop selling" test tells "no grid meter reading" apart from "nothing sold right now"
+- Self-test and error reports carry a little more for the developer (how a write went, how many controls didn't take, the kind of Home Assistant refusal - never names), so failures can be traced
+
+## 1.1.7 – 2026-12-07
+
+- Fixed: with "My supplier bills per hour" on, Energy Pilot couldn't make a plan (new in 1.1.6)
+- Outside Denmark: a transfer price by day and by night on top of spot, with the country's usual night hours filled in (Finland 22-07, Sweden and Norway 22-06) and changeable - for Energy Pilot's own spot prices and a spot sensor (Nord Pool) alike
+- Feed-in that follows the market price: a supplier's bonus as a percentage on top, in the hours set and only above 0 - ready for the Netherlands from 2027
+- Octopus Power Down sessions are only joined while Energy Pilot controls the battery - in shadow it touches nothing
+- A battery whose level is read but not its power (a Powerwall): the grid's direction is no longer guessed from the balance, and a wrong one found before is dropped (#121)
+- EcoFlow PowerOcean through ef_powerocean_tcpmodbus: a profile of its own, found by itself
+
+## 1.1.6 – 2026-12-07
+
+- "My supplier bills per hour" under Prices: where the market sets a price each quarter but the supplier bills the hour's average (Budget Energie), Energy Pilot averages the quarters and plans in whole hours - buying and a market feed-in price alike (#118)
+- EcoFlow STREAM through EcoFlow's own local integration (ha_ecoflow_official): a profile of its own, found by itself - holding limits discharging to 0 so the sun still fills it, charging and selling by the battery's target power
+- Deye via ESPHome: the controls are also found when the battery level comes from another board (the battery's BMS) - through the battery power sensor's device. The Lewa-Reka names (time_of_use_N_soc, system_work_mode, max_sell_power) are known too, and a time point's own grid charge switch is no longer taken for the global one
+- Older GoodWe BP inverters (e.g. GW5000S-BP): the GoodWe library can't set their grid charging yet - the plan leaves it out and the self-test says so instead of failing (#120)
+- Runs cheaply: machines dismissed at the start can be offered again - "Show dismissed suggestions again" (#119)
+
+## 1.1.5 – 2026-12-07
+
+- Several batteries: each extra battery has its own power direction ("Find out", "+ is charging", "+ is discharging") and finds it by itself from its own level - before, only battery 1 could be turned. Battery 1's direction is now found from its own level, not all the batteries' together (#117)
+- Detailed plan: the sun and house columns show what the plan really counts on (the forecasts after its own corrections), so each row adds up. A new Battery column shows kWh in and out each hour, an hour whose quarters do different things says "Mixed", and the hour under way says "rest of the hour"
+- A car measured through its maker's cloud (MySkoda …): a reading higher than the whole house takes from the grid is taken as stale - the car is shown stopped, the house keeps its own number, and the self-test sees the stop. "Unplugged" or "full" for a moment no longer stops a charging car: it has to hold a few minutes (the fuse still stops at once). Each start and stop now keeps its reason (#107)
+- Wallbox: the self-test waits for Wallbox's slower cloud, sends the resume though the switch says "on" (it also says so while the charger waits for the car), and says so when the charger is locked
+- Growatt SPH through SolarAssistant's own integration: the profile is found by itself
+- Battery level read through evcc: the inverter's controls are found on the inverter, not on evcc's device
+- Dashboard card, status view: "Selling from the battery" no longer shows "undefined" under the title (#119)
+
+## 1.1.4 – 2026-12-07
+
+- A car charging on a charger Energy Pilot doesn't control (only a meter, e.g. Clever): the battery holds while the car charges and the sun doesn't cover it, so it isn't emptied into the car but kept for the house (#114)
+- Self-test with a car measured through its maker's cloud: the stop is judged by the grid meter also when the cloud saw the start in time (#107)
+
+## 1.1.3 – 2026-12-07
+
+- go-e over MQTT (go-e MQTT integration): start, stop and the charging current by its "Force state" and "Requested current" - no buttons or template switch needed (#113)
+- Solis before firmware FB00 through SolaX Modbus: a profile of its own, picked by itself - charging and selling by the inverter's battery override at the planned power, holding by the reserve at the level now (#113)
+- A built-in profile none of whose controls are there (the wrong one picked by hand): Energy Pilot names the one that fits, with a button to switch (#113)
+- Australia: no plans at your postcode (WA and the NT aren't in the national data), no postcode found or no network is no longer reported as an error - only a source that answers but can't be read is (#112)
+
+## 1.1.1 – 2026-12-06
+
+- Phone links: Energy Pilot now offers to go on your home screen, like an app - an "Install" button where the browser has one, a short tip on iPhone/iPad. "Not now" waits a week
+
+## 1.1.0 – 2026-12-06
+
+- **Phone links**: under Settings → "On your phone", make links that open Energy Pilot straight from your phone's home screen, without the Home Assistant login. Each link has a name, may only view or also change things, and can be deleted on its own. Add it to the home screen for an Energy Pilot icon without the browser bar. Works away from home through Nabu Casa or your own remote access. Needs the companion 1.7.0 (#111)
+- Australia: only your network's plans, identical plans shown once, same-named plans told apart by their daily charge, and the list grouped by retailer - it used to stop at around 400 plans (#112)
+- An unavailable grid sensor is replaced by a working one from the same integration after half an hour, as for the battery and solar - the grid was worked out from the others and showed the inverter's losses as selling (SolaX/Solis)
+- "Stop selling at negative prices" also finds a control Home Assistant named with "_2" (an integration added twice) (#109)
+
+## 1.0.5 – 2026-12-06
+
+- Self-test: when the battery does the opposite of what was asked, at about the asked power, its power sensor counts the other way - the test turns the sign round by itself and checks again (Marstek, #110)
+
+## 1.0.4 – 2026-12-06
+
+- Cars measured through the car maker's cloud: the self-test's stop is judged by the grid meter alone - the cloud's reading can still say "charging" minutes after the car stopped (#107)
+
+## 1.0.3 – 2026-12-06
+
+- Deye via ESPHome: "Stop selling at negative prices" can now use the inverter's "Solar sell" switch, and suggests it by itself - the sun still covers the house and the battery, only the grid gets none (#109)
+
+## 1.0.2 – 2026-12-06
+
+- Sigenergy: the right "Remote EMS" switch is used (not the power limit switch beside it), the battery limits are found under their old and new names, and Remote EMS is turned on before the limits are set
+- Sigenergy through sigenergy2mqtt: its own profile - the mode is set before the limits, which it refuses otherwise
+- New Zealand: ecosmart's spot price forecasts (a week, every half hour) and Warden's forecasts are picked up by themselves; prices in c/kWh are scaled by themselves
+- Amber Electric (Australia) is found by itself
+
+## 1.0.1 – 2026-12-06
+
+- Cars measured only through the car maker's cloud (Skoda, Tesla, VW, Kia, BMW …): the self-test now sees the start and stop on your grid meter when the car's own reading lags, and the Now view keeps the car in its own bubble while its charging state says "charging", instead of counting it as house use (#107)
+
+## 1.0.0 – 2026-12-06
+
+- Energy Pilot is out of beta. It has run real homes every day for a month - battery, solar, EV and the rest of the house - with no serious faults. Inverters not yet tried on real hardware stay marked 🧪, and the self-test still checks every setup before it takes control
+- The same as 0.150.1 otherwise
+
+## 0.150.1 – 2026-12-06
+
+- Sofar ME 3000-SP / HYD-ES / ZCS: while the sun is sold, the battery now holds in Passive mode (register 4608 = 3), where it truly stays idle - in Timed at 0 W the sun still charged it. Turn on "Sell the sun instead of storing it" to use it (#85)
+
+## 0.150.0 – 2026-12-06
+
+- Power tariff with the three highest days (Sweden, Norway): the plan now prices a day that would push into the top three, not only one above the average, so it uses the battery in the day when that pays. Quarter-hour prices are added up to the metered hour
+- New, opt-in: "Cover the house from the battery in the high-tariff hours". The plan doesn't keep the battery waiting or charge it from the grid in those hours; the sun may still charge it, and if the battery is empty the house buys
+- Sweden: pick your grid company and fuse, and the price, peaks, hours and seasons are filled in. Companies that publish their tariffs in the national standard (Göteborg, Linköping, Katrineholm, Mjölby, Falun, and any that join) are fetched daily and kept current by themselves; the rest come from a checked list. Five peaks and a lower summer price are now understood
+- Norway: one tap finds your grid company and its capacity steps from NVE's open list (only when you ask), and the plan prices the steps; the prices stay current while you use them
+- Flanders: pick your Fluvius area and the capacity tariff is filled in, with the 2.5 kW minimum. The official rates are read from the regulator's yearly workbook, so the new year's prices come by themselves
+- Denmark: the electricity duty and Energinet's tariffs and subscription are fetched from Energinet's price list, so new rates come by themselves. Energy Pilot's own price (without Strømligning or similar) now includes Energinet's transmission tariff too, and uses your grid company's hourly tariff once it is known
+- A price nothing keeps current says so after 13 months: "The price is from 2026 – check it on your bill"
+- "100 % for the next trip" switches off once the car has been unplugged for 10 minutes, also when it left before it was full. A short unplug to move the car doesn't count
+
+## 0.149.1 – 2026-12-06
+
+- The status card no longer says the battery is covering the house when it is at its minimum: it now says the battery is at its minimum and the house takes power from the grid until the battery is charged again, the same words as the battery card
+
+## 0.149.0 – 2026-12-06
+
+- New "My electricity bill" at the top of the savings card: paid so far this month and the whole month expected, the power with the supplier's part, and the subscriptions (supplier, grid company, Energinet). The savings are folded in below it, and each figure is shown in one place only
+- Denmark: Energy Pilot finds your grid company by itself from the price, by matching it against every grid company's tariff in Energinet's open price list, and reads its subscription from there (self-producer with panels). When two fit about as well, it asks once with one tap, and you can always pick it yourself
+- The share picture is new: one tall card with this month's saving as a receipt, the saving day by day, what Energy Pilot has learned about the house (only what it really knows) and a QR code, in 8 languages
+- The settings page no longer blinks: one status call failed over and over after a battery command had been refused for safety, and the page kept redrawing itself
+- Bought and sold power are now kept apart in the ledger, so the bill can show sold power as its own line
+
+## 0.148.2 – 2026-12-05
+
+- Solinteg: the working mode is set first and the power after, since switching the mode resets the power
+- On phones, the notes under "What it learned" now wrap onto their own line, so the whole text shows
+- The whole-charge efficiency measure shows the days it has measured, instead of "0 of 30 points" while it is still collecting
+
+## 0.148.1 – 2026-12-05
+
+- Heat pumps: a pause is held at least 10 minutes before it's let go as usual (the SG Ready rule). Cold, faults and Stop still end it at once
+- Heat pumps: if the heat pump's own SG Ready state shows forced run, the boost stops at once and asks you to check the wiring. "Recommended" (3) is now recognised
+- Heat pumps: a drop in the house's use is only taken as the wrong contact after three boosts in a row, so a dryer finishing doesn't count
+- The heat pump guide now explains that SG Ready must be switched on in the heat pump, and what a Vitocal 250-A heats extra by default
+
+## 0.148.0 – 2026-12-05
+
+- Solinteg (SolaX Modbus): a built-in profile, no scripts needed. Normal is EMS General, Hold is EMS BattCtrl at 0 kW, and charging and selling use EMS BattCtrl at the planned power
+- On Solinteg, sun the plan didn't foresee is let into the battery while it holds, and Hold comes back as soon as the battery starts covering the house
+- New guides in the documentation: Solinteg (including how to keep the house on the battery in high tariff) and heat pumps (SG Ready)
+
+## 0.147.0 – 2026-12-05
+
+- Heat pumps (SG Ready): Energy Pilot tells your heat pump to run more when the sun would otherwise be sold. Pick the "run more" contact under Things (or say yes when Energy Pilot finds it), confirm it once, and it starts in shadow mode
+- Each boost runs 15–60 minutes, never in the cold, and a Shelly is told to switch itself off after an hour, so it ends even if Home Assistant is down (Home Assistant 2026.12 or newer)
+- Energy Pilot measures what the boosts really save by now and then skipping one and comparing. Once that shows it pays, it also uses cheap hours and shows the savings
+- A pause in the dearest hours is offered only when the measurements show the house holds its heat, and only runs if you say yes
+- A hot water boost button (e.g. one-time charge) can be used the same way
+
+## 0.146.1 – 2026-12-05
+
+- With an own inverter profile, Energy Pilot now tells you when a built-in profile fits your inverter in full (it also sets the battery power and is tested in other homes), with one button to switch
+
+## 0.146.0 – 2026-12-05
+
+- On inverters where "hold" still lets the sun charge the battery, the plan used to count on selling that sun. Energy Pilot now notices this by itself after about 15 minutes, and plans those hours as charging from the sun, so the plan matches what the inverter really does
+- Sigenergy: when its controls are switched off in Home Assistant, Energy Pilot says which ones to switch on
+- A warning when the battery power sensor is the whole plant's power (sun, battery and grid together)
+
+## 0.145.0 – 2026-12-05
+
+- Energy Pilot measures how long your inverter and charger take to react, and learns from homes with the same equipment. The self-test and the "car isn't charging" check wait long enough for slow equipment before they call it a failure (never shorter than before, at most 15 minutes)
+- A new car starts with the battery size other homes have learned for the same make and model, instead of a 60 kWh guess, until it has learned its own. Only the make and model are shared, never the name you gave the car
+- The training upload of the shared house model now shows why it fails, and tries 3 times
+
+## 0.144.0 – 2026-12-05
+
+- "Charge now" charges to 100 %, past the everyday target, and switches off when the car is unplugged. The plan and the sun still stop at the target
+- On/off chargers (a smart plug or a switch): once started they stay on for at least 15 minutes, and once stopped they stay off for at least 10, so the relay and the car aren't switched every few minutes. Unplugging, the fuse limit, a full car and "Charge now" still act at once
+- The car card shows today's charging: energy, cost and the share from the sun, across all of today's charges
+
+## 0.143.1 – 2026-12-04
+
+- The battery's "lasts until" sensor no longer updates every few seconds: while the battery is empty it keeps the time it became empty, otherwise it moves in 10-minute steps
+
+## 0.143.0 – 2026-12-04
+
+- No extra margin on the house in the expensive hours any more. Replaying 341 real days from over 100 homes, it cost 3.6 % more: the battery kept power for use that didn't come and lost some of it in the round trip. The plan is redone every few minutes, so use above the forecast is met as it comes. The nightly test can still add a margin for a home where it clearly pays. Minimum level, storm and outage reserves are unchanged
+- Each battery and charger shows its last command as confirmed ✓✓ (read back with its value) or only sent ✓ (can't be read back), or not taken
+- A write that fails stops the rest of that round, so a mode is never switched on after a limit that didn't take. Everything goes again in order. On SolarEdge the command isn't sent when its prerequisite failed
+- The saving card splits this month into sun, battery and Energy Pilot's own share
+- What if over a whole year, once about 300 days are in (calculated weekly): a bigger battery or more panels, winter and summer both counted
+- Octopus Intelligent: the supplier's planned car charging is in the battery plan before it starts, so the battery isn't planned to cover the car, and a new window replans at once
+- Dynamic export limits from the grid company (Australia's CSIP-AUS), read from the inverter's sensor, are kept to – also late in a slot
+- Self-fixes are stricter: a meter counts as stuck only when it stops reporting, not when it reports the same number. A stand-in sensor comes from the same integration, and a reading is only taken as kW when the meters add up that way
+- The nightly replay counts what selling paid each hour (it counted 0)
+- Fixes: the autumn night's repeated hour gets its own quarter-hour prices, and a slot left out of the plan no longer shifts the plan shown after it
+
+## 0.142.3 – 2026-12-04
+
+- The battery shows charging or discharging from 30 W instead of 100 W, so a small off-grid house at night is shown as discharging.
+- Off-grid: a grid sensor that measures something else, such as the rest of the house on the grid, is switched off by itself. This happens when house = sun + battery adds up without it for two hours. It's shown in the list of fixes and can be undone. A generator read on the grid sensor adds up and stays.
+- Plan graph: the hour you tap is highlighted. Tap it again to clear it.
+
+## 0.142.2 – 2026-12-04
+
+- Two batteries: if one keeps charging a minute after being told not to while the other empties, the one emptying is held for 15 minutes instead. The grid covers the rest of the house meanwhile. This only happens while Energy Pilot controls the batteries and the grid is measured.
+- The shared house model is now a small correction of the home's own forecast, never a replacement. It guesses each hour relative to the home's own level, moves the home's forecast at most 30 % towards it, and only after it has hit better in that home for three weeks. It drops back to nothing by itself if it stops helping.
+- The home's own forecast without the shared model is sent with the hourly numbers, so the shared model is measured fairly.
+
+## 0.142.1 – 2026-12-04
+
+- A battery target with a time but no time zone, such as from a storm warning, no longer stops the plan. It's taken as the home's own time.
+
+## 0.142.0 – 2026-12-04
+
+- The battery's round trip is now measured on whole charges and discharges, percent by percent, with the house's own use taken out. It's used once 30 points are seen both ways on 5 days, and only if it passes its self-checks: a realistic number, measurements that agree, steady over time, and close to the grid-jump measurement. Otherwise the plan keeps its current number. You can follow it under Learning → Battery efficiency.
+- Grid charging needs to save about 7 % after the loss, down from 10 %. Small real savings are no longer held back, and tiny ones still are.
+- Power left in the battery at the end of the plan now counts the wear of filling it again.
+- Selling from the battery counts the wear per kWh delivered.
+- Two batteries with a SolarEdge: while the other battery discharges, the SolarEdge can no longer charge from it. It runs self-consumption with charging at 0 for at least 15 minutes at a time, so the inverter's memory isn't worn by switching.
+
+## 0.141.9 – 2026-12-03
+
+- Hours where the sun covers the house are now shown as "Normal", not "Hold". The battery already ran normally in those hours, but the plan made it look like it was saving power in a dear hour.
+- Answers from the developer: every report now has its own "Reply" button, so you can answer more than one at a time.
+
+## 0.141.8 – 2026-12-03
+
+- Charging from the grid now has to save a real share, about 10 % after the battery's loss. No more buying at a high price in the middle of the day to save a few cents in the evening. Big gaps, like cheap nights before a dear evening, charge as before.
+- "The house has bought more than the import limit" can now be put aside with "Not now". It only comes back if a higher peak is seen.
+
+## 0.141.7 – 2026-12-03
+
+- The inverter's "charge cutoff" level (where charging stops) is no longer mistaken for the lowest level it discharges to, so the warning about it is gone. A "min SoC on grid" setting is now recognized as that lowest level.
+
+## 0.141.6 – 2026-12-02
+
+- Feed-in can follow the market price: the raw price of each hour or quarter, plus your supplier's own extra (it can be below 0). It's shown by the feed-in price when Energy Pilot fetches the prices itself, and "Things to check" suggests it when no feed-in price is set.
+- Detailed plan: an hour held at the minimum also shows "Battery empty" (thanks, mbuhansen).
+
+## 0.141.5 – 2026-12-02
+
+- Half-hourly prices: tapping an hour in the plan now offers "Whole hour" or either half of it, so your own charge/sell/keep choice can cover just 30 minutes. (0.141.2 meant to do this, but the plan only shows whole hours.)
+
+## 0.141.4 – 2026-12-02
+
+- Two or more batteries: in normal mode, none of them charges while another discharges more than 300 W, so power doesn't go round in a circle between them – whatever the solar sensor shows.
+- The battery card only says power is dear when the price tile says so too. Otherwise: "The battery covers the house as planned".
+- Detailed plan: "Sun covers the house" and "Battery empty" instead of "Holding" where the battery isn't really held (thanks, mbuhansen).
+
+## 0.141.3 – 2026-12-02
+
+- Own tariff: a period can now be set for one day of the week, like a free Sunday afternoon.
+- The fixed feed-in price now sits right below the feed-in sensor when no sensor is chosen, instead of under Advanced. "No hour pays to sell" takes you to it when it's empty.
 
 ## 0.141.2 – 2026-12-02
 

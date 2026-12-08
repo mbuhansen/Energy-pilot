@@ -20,7 +20,8 @@ from zoneinfo import ZoneInfo
 
 LIST_KEYS = ("prices", "raw_today", "raw_tomorrow", "today", "tomorrow", "forecast", "forecasts", "rates", "data", "prices_today",
              "prices_tomorrow")  # "forecasts": Amber, "rates": Octopus Energy
-TIME_KEYS = ("start", "startsAt", "starts_at", "hour", "time", "from", "start_time", "valid_from", "datetime", "timestamp")
+TIME_KEYS = ("start", "startsAt", "starts_at", "hour", "time", "from", "start_time", "valid_from", "datetime", "timestamp",
+             "trading_datetime")  # "trading_datetime": Warden (New Zealand)
 VALUE_KEYS = ("price", "value", "total", "price_inc_vat", "value_inc_vat", "price_ct_per_kwh", "per_kwh", "electricity_price")
 
 
@@ -122,12 +123,14 @@ def companions(states: dict[str, dict], entity_id: str) -> list[str]:
 
 
 def now_price(states: dict[str, dict], entity_id: str | None, tz: ZoneInfo, scale: float = 1.0,
-              add: float = 0.0, vat: float = 0.0) -> float | None:
+              add: Any = 0.0, vat: float = 0.0) -> float | None:
     """The price now: the entity's state, or (an event entity like Octopus') the slot now from its rates. scale: a
     price given in øre/cents is turned into kroner/euros (found by autofix.py). add/vat: a bare spot price (Nord Pool
     in Home Assistant) gets the user's taxes and surcharge, then VAT."""
     if not entity_id or not (s := states.get(entity_id)):
         return None
+    if callable(add):
+        add = add(datetime.now(tz))  # a day/night transfer price: the one for now
     try:
         return round((float(s.get("state")) * scale + add) * (1 + vat), 5)
     except (TypeError, ValueError):
@@ -141,7 +144,7 @@ def now_price(states: dict[str, dict], entity_id: str | None, tz: ZoneInfo, scal
 
 
 def collect(states: dict[str, dict], entity_id: str | None, own: list[dict[str, Any]], tz: ZoneInfo,
-            service: list[dict[str, Any]] | None = None, scale: float = 1.0, add: float = 0.0,
+            service: list[dict[str, Any]] | None = None, scale: float = 1.0, add: Any = 0.0,
             vat: float = 0.0) -> tuple[dict[datetime, float], dict[str, Any]]:
     """All known prices from the integration, with the missing hours filled from Energy Pilot's own prices.
     Returns (prices, info) - info says what was filled and if tomorrow is still missing."""
@@ -173,7 +176,8 @@ def collect(states: dict[str, dict], entity_id: str | None, own: list[dict[str, 
                 prices.update(tempo.prices(states, tz, now))
                 own = []  # spot prices say nothing about tomorrow's colour - don't fill with them
         if scale != 1.0 or add or vat:
-            prices = {k: round((v * scale + add) * (1 + vat), 5) for k, v in prices.items()}
+            addf = add if callable(add) else (lambda _t, a=add: a)  # (a day/night transfer price: by the slot's hour)
+            prices = {k: round((v * scale + addf(k)) * (1 + vat), 5) for k, v in prices.items()}
     mine = {}
     for p in own or []:
         when = _when(p.get("start"), tz)

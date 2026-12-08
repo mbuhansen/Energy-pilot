@@ -81,11 +81,14 @@ class Learning:
         return bool(self.tune_on()) if callable(self.tune_on) else False
 
     def plan_settings(self) -> tuple[float, float]:
-        """(end factor, margin) for the plan: what was learned, with the nightly test's small adjustment when it's on."""
+        """(end factor, margin) for the plan. The margin starts at nothing: replaying 341 real days of 100+ homes, adding
+        the house's usual error in the dear hours cost 3.6 % more (the battery kept power for use that didn't come, and
+        lost it in the round trip) - the plan is redone every few minutes, so use above the forecast is met as it comes.
+        Only the nightly test of this home's own days may add a margin, and only when it clearly pays here."""
         if not self.tuned():
-            return self.end_factor, self.margin
+            return self.end_factor, 0.0
         t = self.state.get("tune") or {}
-        return self.end_factor * float(t.get("f", 1.0)), max(0.0, self.margin + float(t.get("m", 0.0)))
+        return self.end_factor * float(t.get("f", 1.0)), max(0.0, float(t.get("m", 0.0)))
 
     @property
     def end_factor(self) -> float:
@@ -170,7 +173,10 @@ class Learning:
         # The battery served the extra load too (a heat pump on its own meter - extraload.py): in the replay, not in
         # the house's error above.
         extra = extra or {}
-        hours = [Hour(datetime.fromisoformat(h + ":00:00").replace(tzinfo=day.tzinfo), prices[h], 0.0, house[h] + extra.get(h, 0.0), pv.get(h, 0.0))
+        # What selling paid that hour, as the plan knew it then (0 only where nothing is sold): replayed at 0, keeping
+        # power looked better than the live plan - which can sell it - finds it (a dynamic export tariff).
+        hours = [Hour(datetime.fromisoformat(h + ":00:00").replace(tzinfo=day.tzinfo), prices[h],
+                      float((exp.get(h) or {}).get("sell") or 0.0), house[h] + extra.get(h, 0.0), pv.get(h, 0.0))
                  for h in sorted(house) if h in prices]
         if len(hours) >= 18 and soc_start is not None:
             from .engine import end_price
@@ -196,17 +202,25 @@ class Learning:
             report.update(saving=round(p.saving + stored, 2), stored=stored, cost=p.cost, cost_without=p.cost_without, best_factor=best)
         # Both ways of forecasting, each against what really happened (for the blend).
         for kind, real in (("house", house), ("sun", self.unlimited(pv))):
-            for way, col in (("simple", f"{kind}_s"), ("ml", f"{kind}_m")) + ((("common", "house_c"),) if kind == "house" else ()):
+            for way, col in (("simple", f"{kind}_s"), ("ml", f"{kind}_m")):
                 pairs = [(exp[h][col], real[h]) for h in exp if h in real and exp[h].get(col) is not None
                          and (kind == "house" or (exp[h].get("sun_s") or 0) > 0.05 or real[h] > 0.05)]
                 if len(pairs) >= 6:
                     report[f"{kind}_err_{way}"] = round(mean(abs(a - b) for a, b in pairs), 3)
+        # The shared model's move (sharedmodel.py): the own forecast and the own moved towards the shared one, on the
+        # very same hours - the move earns its say only by hitting better here (blend.Mixer.update_common).
+        both = [(exp[h]["house_l"], exp[h]["house_cb"], house[h]) for h in exp if h in house
+                and exp[h].get("house_l") is not None and exp[h].get("house_cb") is not None]
+        if len(both) >= 6:
+            report["house_err_own"] = round(mean(abs(o - r) for o, _m, r in both), 3)
+            report["house_err_moved"] = round(mean(abs(m - r) for _o, m, r in both), 3)
         # Plan against what happened, hour by hour - the "Plan vs. real" chart. Only the newest day keeps them.
         rows = []
         for h in sorted(set(exp) | set(house)):
             e = exp.get(h) or {}
             rows.append({"h": int(h[11:13]), "house": [_r(e.get("house")), _r(house.get(h))], "sun": [_r(e.get("sun")), _r(pv.get(h)) if pv else None],
-                         "soc": [_r(e.get("soc_plan"), 0), _r((soc or {}).get(h), 0)], "price": _r(prices.get(h), 3)})
+                         "soc": [_r(e.get("soc_plan"), 0), _r((soc or {}).get(h), 0)], "price": _r(prices.get(h), 3),
+                         "hl": _r(e.get("house_l"))})  # the own forecast without the shared model (the training's measure)
         report["hours"] = rows
         from . import tune
 
